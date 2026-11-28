@@ -1,0 +1,127 @@
+# 每天一条仓库健康报告：与上游的差距、release/tag 对比、依赖安全审计、过期依赖。
+# 报告写在一条固定标题的 issue 里（[bot] 仓库健康报告），存在就更新内容，不重复开新的。
+#
+# 身份：默认 github-actions[bot]（GITHUB_TOKEN）；配了 BOT_PAT 就用机器用户，没配自动退回。
+# 定时：UTC 00:23 = 北京时间 08:23。
+name: bot-health
+
+on:
+  schedule:
+    # UTC 00:23 → 北京时间 08:23
+    - cron: '23 0 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: bot-health
+  cancel-in-progress: false
+
+jobs:
+  health:
+    name: 生成健康报告
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+
+    env:
+      GH_TOKEN: ${{ secrets.BOT_PAT || secrets.GITHUB_TOKEN }}
+      BOT_PAT_PRESENT: ${{ secrets.BOT_PAT != '' }}
+
+    steps:
+      - name: 检出仓库（完整历史，算落后提交要用）
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: 记录身份
+        id: whoami
+        run: |
+          set -euo pipefail
+          login="$(gh api user --jq .login)"
+          echo "login=$login" >> "$GITHUB_OUTPUT"
+          if [ "${BOT_PAT_PRESENT:-false}" = "true" ]; then
+            echo "::notice::报告以机器用户 ${login} 发布（BOT_PAT）"
+          else
+            echo "::notice::报告以内置身份 ${login} 发布（未配置 BOT_PAT）"
+          fi
+
+      - name: 准备 Rust 工具链（cargo-audit / cargo-outdated，失败不影响报告）
+        id: rust
+        continue-on-error: true
+        timeout-minutes: 15
+        run: |
+          set -uo pipefail
+          if ! command -v cargo >/dev/null 2>&1; then
+            echo "::warning::runner 上没有 cargo，跳过 Rust 审计"
+            echo "cargo=missing" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          cargo --version
+          # cargo-audit：装不上或超时就跳过，由 CLI 在报告里注明跳过原因
+          if cargo audit --version >/dev/null 2>&1; then
+            echo "cargo-audit 已就绪"
+          else
+            echo "::notice::安装 cargo-audit（超时会跳过审计，不失败）"
+            timeout 600 cargo install cargo-audit --locked || echo "::warning::cargo-audit 安装失败或超时，报告里会标注跳过"
+          fi
+          # cargo-outdated：同样尽力而为
+          if cargo outdated --version >/dev/null 2>&1; then
+            echo "cargo-outdated 已就绪"
+          else
+            echo "::notice::安装 cargo-outdated（超时会跳过，不失败）"
+            timeout 420 cargo install cargo-outdated --locked || echo "::warning::cargo-outdated 安装失败或超时，报告里会标注跳过"
+          fi
+          cargo audit --version 2>/dev/null || true
+          cargo outdated --version 2>/dev/null || true
+
+      - name: 生成并写入报告（存在则更新同一条 issue）
+        id: report
+        timeout-minutes: 20
+        run: |
+          set -uo pipefail
+          set +e
+          node tools/captae-bot/captae-bot.mjs health --open-issue --json > health.json 2> health-error.log
+          code=$?
+          set -e
+          cat health-error.log || true
+          if [ ! -s health.json ]; then
+            echo "::error::健康检查没有产出 JSON（退出码 ${code}）"
+            exit 1
+          fi
+          jq -r '.markdown' health.json > health.md || true
+          echo "issue_action=$(jq -r '.issue.action // "none"' health.json)" >> "$GITHUB_OUTPUT"
+          echo "issue_number=$(jq -r '.issue.number // ""' health.json)" >> "$GITHUB_OUTPUT"
+          echo "issue_url=$(jq -r '.issue.url // ""' health.json)" >> "$GITHUB_OUTPUT"
+          behind="$(jq -r '.sections.divergence.behind // "?"' health.json)"
+          echo "behind=${behind}" >> "$GITHUB_OUTPUT"
+          echo "::notice::落后上游 ${behind} 个提交"
+          if [ "${behind}" != "0" ] && [ "${behind}" != "?" ] && [ "${behind}" != "null" ]; then
+            echo "::warning::fork 落后上游 ${behind} 个提交，建议运行 bot-sync-upstream 或本地 captae-bot sync"
+          fi
+
+      - name: 上传报告（便于在 Actions 页面直接看）
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bot-health-report
+          path: |
+            health.json
+            health.md
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: 汇总
+        if: always()
+        run: |
+          {
+            echo "### bot-health"
+            echo ""
+            echo "- 身份：\`${{ steps.whoami.outputs.login }}\`"
+            echo "- 落后上游：${{ steps.report.outputs.behind }}"
+            echo "- 报告 issue：${{ steps.report.outputs.issue_action }} ${{ steps.report.outputs.issue_url }}"
+            echo "- Rust 工具链：${{ steps.rust.outputs.cargo }}"
+          } >> "$GITHUB_STEP_SUMMARY"

@@ -1,0 +1,84 @@
+# PR 自检：冲突、生成物/大文件、受保护分支、描述缺失。
+# 只发评论 + 打标签，**不做 required check、不会让检查失败**，合并与否由人决定。
+#
+# 身份：默认 github-actions[bot]（GITHUB_TOKEN）；配了 BOT_PAT 就用机器用户，没配自动退回。
+# 说明：pull_request_target 不检出 PR 代码（只看 API 元数据），因此对 PR 里的脚本免疫。
+name: bot-pr-guard
+
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+  issues: write
+  pull-requests: write
+
+concurrency:
+  group: bot-pr-guard-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  guard:
+    name: PR 自检（提示，不阻塞）
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: 检出目标分支（只为了拿到 tools/captae-bot）
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: 运行自检
+        id: guard
+        env:
+          GH_TOKEN: ${{ secrets.BOT_PAT || secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -uo pipefail
+          # mergeable 在 GitHub 侧是异步算的，CLI 内部会重试；这里再兜一层
+          set +e
+          node tools/captae-bot/captae-bot.mjs guard --pr "${PR_NUMBER}" --json > guard.json 2> guard-error.log
+          code=$?
+          set -e
+          cat guard-error.log || true
+          if [ ! -s guard.json ]; then
+            # 自检自己出错也不能拦住人合并：只发警告
+            echo "::warning::pr-guard 没有产出结果（退出码 ${code}），跳过本次自检"
+            echo "findings=0" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          findings="$(jq -r '(.findings // []) | length' guard.json)"
+          labels="$(jq -r '(.labels // []) | join(", ")' guard.json)"
+          echo "findings=${findings}" >> "$GITHUB_OUTPUT"
+          echo "labels=${labels}" >> "$GITHUB_OUTPUT"
+          echo "mergeable=$(jq -r '.mergeable // "?"' guard.json)" >> "$GITHUB_OUTPUT"
+          jq -r '(.findings // [])[] | "- \(.kind): \(.detail)"' guard.json > findings.md || true
+          cat findings.md || true
+          if [ "${findings}" = "0" ]; then
+            echo "::notice::PR #${PR_NUMBER} 没发现问题"
+          else
+            echo "::warning::PR #${PR_NUMBER} 有 ${findings} 条提示（不影响合并），标签：${labels}"
+          fi
+
+      - name: 汇总（写进 job summary，人不用点进评论也能看到）
+        if: always()
+        run: |
+          {
+            echo "### bot-pr-guard"
+            echo ""
+            echo "- PR：\`#${{ github.event.pull_request.number }}\`"
+            echo "- mergeable：\`${{ steps.guard.outputs.mergeable }}\`"
+            echo "- 提示条数：${{ steps.guard.outputs.findings }}"
+            echo "- 已打标签：\`${{ steps.guard.outputs.labels }}\`"
+            echo ""
+            if [ -f findings.md ]; then
+              echo "#### 发现"
+              echo ""
+              cat findings.md
+            fi
+            echo ""
+            echo "> 本检查不阻塞合并；机器人只做提示。"
+          } >> "$GITHUB_STEP_SUMMARY"

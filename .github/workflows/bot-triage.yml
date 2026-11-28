@@ -1,0 +1,78 @@
+# 自动分流：新 issue / 新 PR / PR 标题改动时，按标题+正文关键词、改动路径打标签，并发一次欢迎评论。
+#
+# 身份：默认 github-actions[bot]（GITHUB_TOKEN）；配了 BOT_PAT 就用机器用户，没配自动退回。
+# 说明：pull_request_target 在「目标分支的代码」上下文里跑，不检出 PR 的代码，只调 GitHub API，
+#      所以是安全的；标签规则和文案都在 tools/captae-bot/bot.config.json 里。
+name: bot-triage
+
+on:
+  issues:
+    types: [opened]
+  pull_request_target:
+    types: [opened, edited]
+
+# 最小必要权限：打标签（issues/pull-requests 写权限）、发评论
+permissions:
+  contents: read
+  issues: write
+  pull-requests: write
+
+concurrency:
+  group: bot-triage-${{ github.event.issue.number || github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  triage:
+    name: 自动打标签
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: 检出目标分支（只为了拿到 tools/captae-bot）
+        uses: actions/checkout@v4
+        with:
+          # pull_request_target 默认检出 base 分支，这里显式写清楚，避免误检出 PR 代码
+          ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: 分类并打标
+        id: triage
+        env:
+          GH_TOKEN: ${{ secrets.BOT_PAT || secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -uo pipefail
+          if [ "${EVENT_NAME}" = "issues" ]; then
+            echo "::notice::处理 issue #${ISSUE_NUMBER}"
+            node tools/captae-bot/captae-bot.mjs triage --issue "${ISSUE_NUMBER}" --json | tee triage.json
+          else
+            echo "::notice::处理 PR #${PR_NUMBER}（${EVENT_NAME}）"
+            node tools/captae-bot/captae-bot.mjs triage --pr "${PR_NUMBER}" --json | tee triage.json
+          fi
+          labels="$(jq -r '(.applied // []) | join(", ")' triage.json 2>/dev/null || echo '')"
+          echo "labels=${labels}" >> "$GITHUB_OUTPUT"
+          if [ -z "${labels}" ]; then
+            echo "::warning::没有匹配到任何标签规则（标题/正文/路径都没有命中 bot.config.json 的关键词）"
+          else
+            echo "::notice::已打标签：${labels}"
+          fi
+
+      - name: 汇总
+        if: always()
+        env:
+          TARGET: ${{ github.event.issue.number || github.event.pull_request.number }}
+        run: |
+          {
+            echo "### bot-triage"
+            echo ""
+            echo "- 事件：\`${{ github.event_name }}\`"
+            echo "- 对象：\`#${TARGET}\`"
+            echo "- 标签：\`${{ steps.triage.outputs.labels }}\`"
+            if [ -f triage.json ]; then
+              echo "- 标题：$(jq -r '.title // "-"' triage.json)"
+              echo "- 欢迎评论：$(jq -r '.welcome.posted // false' triage.json)"
+              echo "- Conventional Commits：$(jq -r '.conventionalCommits.ok // "n/a"' triage.json)"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"

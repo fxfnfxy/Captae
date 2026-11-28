@@ -1,0 +1,173 @@
+# 把 fork（fxfnfxy/Captae）的 main 与上游（sol1560/Captae）的 main 对齐。
+#
+# 身份：默认用仓库自带的 GITHUB_TOKEN（即 github-actions[bot]，零配置）；
+#      配了 repo secret BOT_PAT（机器用户的 fine-grained PAT）就用机器用户身份，没配自动退回。
+#      写法见下面的 `${{ secrets.BOT_PAT || secrets.GITHUB_TOKEN }}`。
+# 冲突处理：绝不强推。合并失败就 abort，然后把冲突文件列成 issue（已有同类未关闭 issue 就追加评论）。
+#
+# 定时：UTC 19:17 = 北京时间 03:17（次日）。改时间记得两个都改，GitHub 的 cron 只认 UTC。
+name: bot-sync-upstream
+
+on:
+  schedule:
+    # UTC 19:17 → 北京时间 03:17
+    - cron: '17 19 * * *'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: '只检查与预演，不合并、不推送'
+        type: boolean
+        default: false
+
+# 最小必要权限：要推 main 所以 contents: write；冲突时建 issue 所以 issues: write
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: bot-sync-upstream
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    name: 同步上游 main
+    runs-on: ubuntu-latest
+    # 合并 + 推送可能因为等锁稍慢，给足时间但不无限挂
+    timeout-minutes: 15
+
+    env:
+      # 三层身份的第 2 层回退到第 1 层：有 BOT_PAT 用机器用户，没有就用内置 token
+      GH_TOKEN: ${{ secrets.BOT_PAT || secrets.GITHUB_TOKEN }}
+      BOT_PAT_PRESENT: ${{ secrets.BOT_PAT != '' }}
+      UPSTREAM_URL: https://github.com/sol1560/Captae.git
+      UPSTREAM_BRANCH: main
+      FORK_BRANCH: main
+      DRY_RUN: ${{ inputs.dry_run || false }}
+
+    steps:
+      - name: 检出仓库（完整历史，才能安全 merge）
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 0
+          token: ${{ secrets.BOT_PAT || secrets.GITHUB_TOKEN }}
+          persist-credentials: true
+
+      - name: 确认身份（有 PAT 就是机器用户，没有就是 github-actions[bot]）
+        id: whoami
+        run: |
+          set -euo pipefail
+          login="$(gh api user --jq .login)"
+          uid="$(gh api user --jq .id)"
+          echo "login=$login" >> "$GITHUB_OUTPUT"
+          echo "uid=$uid" >> "$GITHUB_OUTPUT"
+          if [ "${BOT_PAT_PRESENT:-false}" = "true" ]; then
+            echo "身份：机器用户 ${login}（来自 secrets.BOT_PAT）"
+            echo "::notice::使用机器用户身份：${login}"
+          else
+            echo "身份：${login}（仓库内置 GITHUB_TOKEN；未配置 BOT_PAT）"
+            echo "::notice::使用内置身份 ${login}；如需机器用户，配置 secret BOT_PAT 即可自动切换"
+          fi
+
+      - name: 配置 git 提交身份
+        run: |
+          set -euo pipefail
+          login='${{ steps.whoami.outputs.login }}'
+          uid='${{ steps.whoami.outputs.uid }}'
+          git config user.name  "${login}"
+          # GitHub 的规范 noreply 地址是 <userid>+<login>@users.noreply.github.com，
+          # 机器人和普通账号都适用，提交才会被正确归到该身份名下
+          git config user.email "${uid}+${login}@users.noreply.github.com"
+          echo "git user: $(git config user.name) <$(git config user.email)>"
+
+      - name: 添加 upstream remote 并 fetch
+        run: |
+          set -euo pipefail
+          if git remote | grep -qx upstream; then
+            git remote set-url upstream "${UPSTREAM_URL}"
+            echo "upstream 已存在，已更新 URL"
+          else
+            git remote add upstream "${UPSTREAM_URL}"
+            echo "已添加 upstream → ${UPSTREAM_URL}"
+          fi
+          git fetch --prune --no-tags upstream "${UPSTREAM_BRANCH}"
+          echo "::notice::已 fetch 上游 ${UPSTREAM_BRANCH}"
+
+      - name: 预检差距
+        id: gap
+        run: |
+          set -euo pipefail
+          counts="$(git rev-list --left-right --count "upstream/${UPSTREAM_BRANCH}...HEAD")"
+          behind="$(echo "$counts" | awk '{print $1}')"
+          ahead="$(echo "$counts" | awk '{print $2}')"
+          echo "behind=$behind" >> "$GITHUB_OUTPUT"
+          echo "ahead=$ahead" >> "$GITHUB_OUTPUT"
+          echo "落后上游 ${behind} 个提交，本地领先 ${ahead} 个提交"
+          if [ "$behind" -eq 0 ]; then
+            echo "::notice::已经与上游一致（落后 0），本次不需要同步"
+          else
+            echo "::notice::上游新增 ${behind} 个提交，准备合并"
+          fi
+
+      - name: 合并并推送（失败不推送，冲突转 issue）
+        id: sync
+        env:
+          # 交给 CLI 做合并 + 冲突转 issue，逻辑只有一份，本地跑一样
+          ISSUE_ON_CONFLICT: 'true'
+        run: |
+          set -uo pipefail
+          args="sync --issue-on-conflict --json"
+          if [ "${DRY_RUN}" = "true" ]; then
+            args="sync --dry-run --json"
+            echo "::warning::dry_run=true，只预演不合并"
+          fi
+          set +e
+          node tools/captae-bot/captae-bot.mjs $args > sync-result.json 2> sync-error.log
+          code=$?
+          set -e
+          cat sync-error.log || true
+          cat sync-result.json || true
+          status="$(jq -r '.status // "unknown"' sync-result.json 2>/dev/null || echo unknown)"
+          echo "status=$status" >> "$GITHUB_OUTPUT"
+          case "$status" in
+            up-to-date)
+              echo "::notice::已是最新，无需动作"
+              ;;
+            would-sync)
+              echo "::notice::dry-run：可快进合并，本次未改动"
+              ;;
+            synced)
+              echo "::notice::同步完成并已推送"
+              ;;
+            conflict)
+              echo "::warning::检测到与上游的冲突，已 abort 合并并转成 issue（未强推）"
+              ;;
+            merged-locally)
+              echo "::warning::已合并到本地但按要求未推送"
+              ;;
+            dirty-worktree)
+              echo "::warning::工作区不干净，已跳过（runner 上通常意味着有别的步骤改了文件）"
+              ;;
+            push-failed)
+              echo "::error::合并成功但推送失败，看日志：可能是 BOT_PAT 缺失导致 GITHUB_TOKEN 无法推送 workflow 文件，或分支保护禁止直推"
+              exit 1
+              ;;
+            *)
+              echo "::error::同步失败（CLI 退出码 ${code}），见上面的日志"
+              exit 1
+              ;;
+          esac
+
+      - name: 汇总
+        if: always()
+        run: |
+          {
+            echo "### bot-sync-upstream"
+            echo ""
+            echo "| 项 | 值 |"
+            echo "| --- | --- |"
+            echo "| 身份 | \`${{ steps.whoami.outputs.login }}\` |"
+            echo "| 落后 / 领先（同步前） | ${{ steps.gap.outputs.behind }} / ${{ steps.gap.outputs.ahead }} |"
+            echo "| 结果 | \`${{ steps.sync.outputs.status }}\` |"
+            echo "| dry_run | \`${DRY_RUN}\` |"
+          } >> "$GITHUB_STEP_SUMMARY"

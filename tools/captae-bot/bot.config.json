@@ -1,0 +1,109 @@
+{
+  "$comment": "captae-bot 的单一配置源：工作流与本地 CLI 都读这一份。改这里 = 改 BOT 行为。",
+  "version": 1,
+
+  "upstream": {
+    "owner": "sol1560",
+    "repo": "Captae",
+    "branch": "main",
+    "remote": "upstream",
+    "url": "https://github.com/sol1560/Captae.git"
+  },
+
+  "fork": {
+    "owner": "fxfnfxy",
+    "repo": "Captae",
+    "branch": "main",
+    "remote": "origin"
+  },
+
+  "sync": {
+    "strategy": "ff-only-then-merge",
+    "conflictPolicy": "issue",
+    "conflictIssueTitle": "[bot] 上游同步冲突",
+    "conflictLabel": "sync",
+    "maxConflictFilesInIssue": 60,
+    "maxCommitsInIssue": 40
+  },
+
+  "health": {
+    "issueTitle": "[bot] 仓库健康报告",
+    "issueLabel": "health",
+    "upstreamCommitWindow": 10,
+    "auditTimeoutMs": 300000
+  },
+
+  "triage": {
+    "welcomeIssueMarker": "<!-- captae-bot:welcome-issue -->",
+    "welcomePrMarker": "<!-- captae-bot:welcome-pr -->",
+    "conventionalCommitMarker": "<!-- captae-bot:conventional-commits -->",
+    "conventionalCommitPattern": "^(feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert)(\\([a-z0-9._\\/-]+\\))?!?: .+",
+    "bodyMinLengthForLabel": 10
+  },
+
+  "guard": {
+    "commentMarker": "<!-- captae-bot:pr-guard -->",
+    "largeFileThresholdBytes": 2097152,
+    "maxFilesInspectedForSize": 120,
+    "descriptionMinLength": 20
+  },
+
+  "sizeThresholds": {
+    "S": 50,
+    "M": 300
+  },
+
+  "protectedBranches": ["main", "master"],
+
+  "labels": [
+    { "name": "bot", "color": "6F42C1", "description": "由 captae-bot 自动创建/维护" },
+    { "name": "bug", "color": "D73A4A", "description": "功能异常或回归" },
+    { "name": "enhancement", "color": "A2EEEF", "description": "新功能或改进建议" },
+    { "name": "question", "color": "D876E1", "description": "使用疑问 / 需要解释" },
+    { "name": "docs", "color": "0075CA", "description": "文档相关" },
+    { "name": "ci", "color": "E4E669", "description": "GitHub Actions / 构建流水线" },
+    { "name": "i18n", "color": "C5DEF5", "description": "多语言 / 本地化" },
+    { "name": "android", "color": "3DDC84", "description": "Android 端" },
+    { "name": "desktop", "color": "1D76DB", "description": "桌面端（Windows/macOS/Linux）" },
+    { "name": "extension", "color": "FBCA04", "description": "浏览器扩展 / 用户脚本" },
+    { "name": "security", "color": "B60205", "description": "安全相关改动或漏洞报告" },
+    { "name": "dependencies", "color": "0366D6", "description": "依赖升级或清单变更" },
+    { "name": "sync", "color": "0E8A16", "description": "与上游仓库同步相关" },
+    { "name": "health", "color": "0075CA", "description": "仓库健康报告" },
+    { "name": "conflict", "color": "E11D21", "description": "存在合并冲突" },
+    { "name": "needs-info", "color": "FEF2C0", "description": "信息不足，需要补充描述" },
+    { "name": "generated", "color": "E99695", "description": "改动包含生成物或大文件" },
+    { "name": "size/S", "color": "C2E0C6", "description": "改动 ≤ 50 行" },
+    { "name": "size/M", "color": "FBCA04", "description": "改动 51–300 行" },
+    { "name": "size/L", "color": "D93F0B", "description": "改动 > 300 行" }
+  ],
+
+  "keywords": {
+    "bug": ["bug", "error", "crash", "panic", "regression", "broken", "traceback", "not working", "doesn't work", "报错", "崩溃", "失败", "异常", "回归", "不工作", "闪退"],
+    "enhancement": ["feature", "enhancement", "improvement", "proposal", "suggestion", "support", "请求", "建议", "希望", "新增", "支持", "优化", "能不能"],
+    "question": ["question", "how to", "how do i", "help", "why", "疑问", "怎么", "为什么", "如何", "求助", "请问"],
+    "docs": ["documentation", "docs", "readme", "typo", "文档", "说明", "注释", "错别字"],
+    "ci": ["ci", "workflow", "github actions", "pipeline", "build failed", "构建失败", "流水线"],
+    "i18n": ["i18n", "l10n", "translation", "translate", "locale", "翻译", "本地化", "多语言", "简体", "繁体"],
+    "security": ["security", "vulnerability", "cve", "xss", "csrf", "ssrf", "injection", "rce", "privilege escalation", "漏洞", "安全", "注入", "越权", "提权", "泄露"],
+    "dependencies": ["dependency", "dependencies", "upgrade", "bump", "依赖", "升级", "版本号"],
+    "android": ["android", "apk", "aab", "gradle", "kotlin", "adb", "安卓", "安卓版"],
+    "desktop": ["desktop", "windows", "macos", "linux", "tray", "electron", "tauri", "客户端", "桌面版"],
+    "extension": ["extension", "userscript", "tampermonkey", "chrome", "firefox", "插件", "扩展", "油猴"]
+  },
+
+  "pathRules": {
+    "ci": [".github/workflows/", ".github/actions/", "tools/"],
+    "android": ["android/", "app/", "gradle/", "gradlew", "settings.gradle", "build.gradle"],
+    "desktop": ["desktop/", "src-tauri/", "electron/", "crates/desktop"],
+    "extension": ["extension/", "extensions/", "userscript/", "manifest.json"],
+    "docs": ["docs/", ".md"],
+    "i18n": ["locales/", "i18n/", "translations/", "l10n/"],
+    "dependencies": ["Cargo.toml", "Cargo.lock", "package.json", "package-lock.json", "pnpm-lock.yaml", "yarn.lock"]
+  },
+
+  "guardPatterns": {
+    "generated": ["target/", "node_modules/", "dist/", "build/", ".next/", ".turbo/", "*.min.js", "*.min.css", "*.map"],
+    "binaryExtensions": [".apk", ".aab", ".ipa", ".exe", ".dll", ".so", ".dylib", ".aar", ".jar", ".class", ".dex", ".o", ".obj", ".a", ".bin", ".wasm", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".pdf", ".zip", ".7z", ".tar", ".gz", ".woff", ".woff2", ".ttf", ".otf"]
+  }
+}
