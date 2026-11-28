@@ -57,8 +57,15 @@ jobs:
         id: whoami
         run: |
           set -euo pipefail
-          login="$(gh api user --jq .login)"
-          uid="$(gh api user --jq .id)"
+          # GITHUB_TOKEN 是「安装令牌」，背后没有用户：`gh api user` 会 403 Resource not accessible
+          # by integration。所以没有 BOT_PAT 时内置身份直接写死 github-actions[bot]（GitHub 固定 user id 41898282）。
+          if [ "${BOT_PAT_PRESENT:-false}" = "true" ]; then
+            login="$(gh api user --jq .login)"
+            uid="$(gh api user --jq .id)"
+          else
+            login="github-actions[bot]"
+            uid="41898282"
+          fi
           echo "login=$login" >> "$GITHUB_OUTPUT"
           echo "uid=$uid" >> "$GITHUB_OUTPUT"
           if [ "${BOT_PAT_PRESENT:-false}" = "true" ]; then

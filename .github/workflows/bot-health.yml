@@ -41,7 +41,12 @@ jobs:
         id: whoami
         run: |
           set -euo pipefail
-          login="$(gh api user --jq .login)"
+          # GITHUB_TOKEN 背后没有用户（gh api user 会 403），内置身份直接写死 github-actions[bot]
+          if [ "${BOT_PAT_PRESENT:-false}" = "true" ]; then
+            login="$(gh api user --jq .login)"
+          else
+            login="github-actions[bot]"
+          fi
           echo "login=$login" >> "$GITHUB_OUTPUT"
           if [ "${BOT_PAT_PRESENT:-false}" = "true" ]; then
             echo "::notice::报告以机器用户 ${login} 发布（BOT_PAT）"
