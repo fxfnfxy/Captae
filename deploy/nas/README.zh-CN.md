@@ -17,6 +17,32 @@ QNAP 自带 glibc 比 Ubuntu 22.04 老，官方 `.deb` 里的二进制直接跑�
 
 ---
 
+## 本机实测结果（QNAP TS-963N，2026-11-29）
+
+在这台机器上已经跑通，参数与坑都记在这里，换一台 NAS 时照抄：
+
+| 项 | 实测值 |
+| --- | --- |
+| 系统 | QTS 5.2.11 (20261114)，x86_64，glibc **2.21**（所以必须容器） |
+| Docker | 27.1.2-qnap8，CLI 在 `/share/CACHEDEV1_DATA/.qpkg/container-station/bin/docker`（不在 PATH，install.sh 会自动找） |
+| Compose | v2.29.1-qnap2 |
+| 网络 | `archive.ubuntu.com` 直连可用（约 1 MB/s）；`mirrors.aliyun.com` 的 **https** 源在容器里全部 Ign/403，别换 |
+| 部署目录 | `/share/CACHEDEV1_DATA/Container/captae-deploy`（SMB 里是 `\\<NAS>\Container\captae-deploy`） |
+| 数据 / 下载 | `/share/CACHEDEV1_DATA/Container/captae/data` · `/share/CACHEDEV1_DATA/Container/captae/downloads` |
+| 端口 | `8787`（`docker ps` 显示 `Up (healthy) 0.0.0.0:8787->8787/tcp`） |
+| 容器内引擎 | yt-dlp 2026.10.26 · ffmpeg n9.0.2 · aria2 1.37.0 · deno 2.9.8 |
+| 冒烟结果 | `POST /api/download`（samplelib 5s 1080p）→ `status=done exit=0`，`engine=aria2`，`asset_id=1`，文件落在 downloads |
+| 探测能力 | `POST /api/probe` 对 bilibili 正常返回 1080p/720p/480p 各档体积 |
+
+构建耗时参考：基础镜像 15s（daocloud 镜像）、apt 142s、解包 + 组装 13s（254MB deb 走构建上下文，不再联网下载）。
+
+### 两个实测出来的坑
+
+1. **GitHub 加速镜像的分片响应会坏**：`ghfast.top` 之类代理对 `Range` 请求返回的字节不可信，
+   多线程分片下载 254MB 后 sha256 一定对不上（大小却一样）。要么单连接顺序下载（`-C -` 续传，实测 3.5 MB/s，1 分钟完），
+   要么像这里一样把 deb 放进构建上下文离线构建。Dockerfile 里已经改成 `--http1.1 ... -C -`。
+2. **健康检查要走带令牌的 URL**：容器带 `API_TOKEN` 时 `/health` 也会 401，
+   `HEALTHCHECK` 用 `?token=${API_TOKEN}`（见 Dockerfile / compose），否则永远 `starting`。
 ## 三条部署路径，挑一条
 
 ### 路径 A：SSH 一条命（推荐，能拿到 SSH 就能全自动）
@@ -42,7 +68,7 @@ ssh daniel@NAS "cd /share/CACHEDEV1_DATA/Container/captae-deploy && sudo bash in
 1. Container Station → **应用程序** → 创建 → 选「粘贴 YAML / 从文件导入」。
 2. 粘贴 `docker-compose.yml`，把两处 `volumes` 改成本机真实路径，例如：
    - `${CAPTAE_DATA_DIR}` → `/share/CACHEDEV1_DATA/Container/captae/data`
-   - `${CAPTAE_OUT_DIR}` → `/share/CACHEDEV1_DATA/Download/captae`
+   - `${CAPTAE_OUT_DIR}` → `/share/CACHEDEV1_DATA/Container/captae/downloads`
 3. `API_TOKEN` 换成随机串（`head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n'`）。
 4. 但界面导入**只能起容器、不能构建镜像**，所以要么先 SSH 执行一次 `docker build -t captae-nas:0.2.0 .`，
    要么改用 `image: captae-nas:0.2.0` + 路径 C 传镜像 tar 上去 `docker load`。
@@ -130,7 +156,7 @@ curl -s -X POST http://127.0.0.1:8787/api/download -H 'Content-Type: application
 | 容器内 | 建议的 NAS 路径 | 内容 |
 |---|---|---|
 | `/data` | `/share/CACHEDEV1_DATA/Container/captae/data` | 设置、登录状态、素材库索引、日志 |
-| `/downloads` | `/share/CACHEDEV1_DATA/Download/captae` | 下好的文件（SMB 直接可见） |
+| `/downloads` | `/share/CACHEDEV1_DATA/Container/captae/downloads` | 下好的文件（SMB 直接可见） |
 
 两个目录都要持久化：`/data` 丢了等于重新登录一遍所有网站，`/downloads` 丢了就是文件没了。
 

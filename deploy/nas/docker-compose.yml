@@ -37,7 +37,9 @@ services:
         max-size: "20m"
         max-file: "3"
     healthcheck:
-      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8787/health"]
+      test:
+        - CMD-SHELL
+        - curl -fsS "http://127.0.0.1:8787/health?token=${API_TOKEN}" >/dev/null || exit 1
       interval: 30s
       timeout: 8s
       start_period: 25s
