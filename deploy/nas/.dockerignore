@@ -1,0 +1,6 @@
+# 别把运行时数据和令牌打进镜像
+.env
+data/
+downloads/
+*.log
+captae-nas-*.tar.gz

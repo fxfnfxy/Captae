@@ -1,0 +1,44 @@
+# Captae NAS 编排（QNAP Container Station / 群晖 Docker / unRAID / 任意 docker compose 都能用）
+#
+# 用法（在 NAS 上，本目录里）：
+#   cp .env.example .env      # 改里面的目录和 API_TOKEN
+#   docker compose up -d --build
+#
+# 不想用 compose 也行：见 README.zh-CN.md 的单行 docker run。
+
+services:
+  captae:
+    build:
+      context: .
+      args:
+        # 能直连 Docker Hub 时换成 ubuntu:22.04
+        BASE: ${CAPTAE_BASE_IMAGE:-docker.m.daocloud.io/library/ubuntu:22.04}
+    image: captae-nas:0.2.0
+    container_name: captae
+    restart: unless-stopped
+    ports:
+      - "${API_PORT:-8787}:8787"
+    environment:
+      TZ: ${TZ:-Asia/Shanghai}
+      API_PORT: "8787"
+      API_TOKEN: ${API_TOKEN:-}
+      CAPTAE_MAX_CONCURRENT: ${CAPTAE_MAX_CONCURRENT:-2}
+      CAPTAE_TIMEOUT: ${CAPTAE_TIMEOUT:-7200}
+      CAPTAE_HOME: /data
+      CAPTAE_OUT: /downloads
+    volumes:
+      # 应用数据（登录状态、设置、索引、日志）——务必持久化
+      - ${CAPTAE_DATA_DIR:-./data}:/data
+      # 下载落地目录：指到 NAS 的共享文件夹，这样 SMB / 手机 / 播放器都能直接看到
+      - ${CAPTAE_OUT_DIR:-./downloads}:/downloads
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "3"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8787/health"]
+      interval: 30s
+      timeout: 8s
+      start_period: 25s
+      retries: 3
