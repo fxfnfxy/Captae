@@ -103,6 +103,14 @@ for i in $(seq 1 30); do
     echo "   curl -X POST http://$HOSTIP:$PORT/api/download -H 'Content-Type: application/json' \\"
     echo "        -H 'X-API-Token: $TOKEN' -d '{\"url\":\"https://www.bilibili.com/video/BVxxxxxxxx\",\"resolution\":\"1080p\"}'"
     echo
+    # 若这台机器上已经有 nginx 网关容器（如 web-proxy），把它接进本项目的网络，
+    # 这样网关可以用容器名 proxy_pass http://captae:8787/（片段见 nginx-captae.conf）。
+    if $DOCKER ps --format '{{.Names}}' | grep -qx web-proxy; then
+      $DOCKER network connect captae-deploy_default web-proxy 2>/dev/null \
+        && echo "   网关       已把 web-proxy 接入 captae-deploy_default（nginx 片段见 nginx-captae.conf）" \
+        || echo "   网关       web-proxy 已在 captae-deploy_default 网络里"
+    fi
+    echo
     echo "   看日志：   $DOCKER logs -f captae"
     echo "   MCP：      $DOCKER exec -i captae captae mcp --stdio"
     exit 0

@@ -43,6 +43,72 @@ QNAP 自带 glibc 比 Ubuntu 22.04 老，官方 `.deb` 里的二进制直接跑�
    要么像这里一样把 deb 放进构建上下文离线构建。Dockerfile 里已经改成 `--http1.1 ... -C -`。
 2. **健康检查要走带令牌的 URL**：容器带 `API_TOKEN` 时 `/health` 也会 401，
    `HEALTHCHECK` 用 `?token=${API_TOKEN}`（见 Dockerfile / compose），否则永远 `starting`。
+## 接进现有反代（已配好：`https://daniel-js.cn:8443/captae/`）
+
+这台 NAS 的对外链路是**两层反代**，Captae 挂在最内层：
+
+```
+公网 → 光猫 8443 → QNAP 自带反向代理（/usr/sbin/reverseproxy，TLS 终止，证书 Let's Encrypt *.daniel-js.cn）
+      └─ daniel-js.cn:8443 → http://192.168.1.9:8099   （整站转给自建 nginx）
+            └─ nginx 网关 web-proxy:8099（按路径前缀分流）
+                  └─ /captae/ → captae:8787（本项目容器）
+```
+
+要点：
+- QNAP 自带反代只做「TLS + 域名 → 8099」，**路径分流全在自建 nginx 里**（规则见 `/etc/config/reverseproxy/reverseproxy.json`，只有一条 `daniel-js.cn:8443 → 8099`）。
+- 网关是容器 `web-proxy`（nginx:1.27-alpine），配置挂载在 `/share/Container/web-proxy/nginx.conf`，只监听 8099 的 HTTP。
+- 网关在 QTS 默认 `bridge`（10.0.3.x），captae 在 `captae-deploy_default`（172.29.x）——**跨网络到宿主 8787 的回环会被挡**，
+  所以要把网关也接进 captae 的网络：`sudo sh attach-gateway.sh`（等价 `docker network connect captae-deploy_default web-proxy`）。
+  接上后 nginx 才能 `proxy_pass http://captae:8787/`（容器名解析）。容器重建 web-proxy 后要重跑一次。
+
+实际加的配置（完整片段见 [nginx-captae.conf](nginx-captae.conf)）：
+
+```nginx
+location = /captae { return 301 /captae/; }
+location /captae/ {
+    proxy_pass http://captae:8787/;      # 尾斜杠 = 剥掉 /captae 前缀
+    proxy_http_version 1.1;
+    proxy_set_header Host $http_host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_read_timeout 300s;
+    proxy_send_timeout 300s;
+}
+```
+
+验证结果（2026-11-30 实测）：
+
+| 路径 | 结果 |
+|---|---|
+| `http://127.0.0.1:8099/captae/health?token=…` | 200 |
+| `http://127.0.0.1:8099/captae/health`（无令牌） | 401 |
+| `https://daniel-js.cn:8443/captae/health?token=…` | 200 |
+| `https://daniel-js.cn:8443/captae/api/status?token=…` | 200（返回引擎版本 JSON） |
+| 其它站点 `/`、`/daohang/` | 200（未受影响） |
+
+外网用法：
+
+```bash
+curl -X POST https://daniel-js.cn:8443/captae/api/download \
+     -H 'Content-Type: application/json' -H 'X-API-Token: <API_TOKEN>' \
+     -d '{"url":"https://www.bilibili.com/video/BVxxxx","resolution":"1080p"}'
+```
+
+安全提醒：这个地址现在是**公网可达**的，鉴权只有那一个 32 位令牌。
+建议至少做到——令牌别外传（它是 `?token=` 可见的，日志里会留痕，介意就只用 `X-API-Token` 头）；
+想更稳就用 `nginx-captae.conf` 里注释掉的 `limit_req` 限流，或者把 `POST /captae/api/download` 限制到内网/Tailscale 网段。
+
+回滚：`cd /share/Container/web-proxy && cp nginx.conf.bak.captae-<时间戳> nginx.conf && docker exec web-proxy nginx -s reload`。
+
+**其它外网方案对比**
+
+| 方案 | 怎么接 | 适合 |
+|---|---|---|
+| 现有网关路径前缀（当前做法） | `/captae/` → `captae:8787` | 已有域名和反代，最省事，零新增端口 |
+| QNAP 反代加子域 | 控制台 → 网络和文件服务 → 反向代理：`captae.daniel-js.cn:8443 → http://192.168.1.9:8787` | 想要 `captae.daniel-js.cn` 这种干净地址；证书是 `*.daniel-js.cn` 通配，直接可用 |
+| Cloudflare Tunnel | NAS 上跑 `cloudflared`，不开放任何端口 | 不想暴露家庭 IP、想加 CF 的 WAF/限流 |
+| Tailscale / WireGuard | 只连自己设备，走内网 IP | 只给自己/家人用，最安全，公网零暴露 |
 ## 三条部署路径，挑一条
 
 ### 路径 A：SSH 一条命（推荐，能拿到 SSH 就能全自动）
