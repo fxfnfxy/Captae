@@ -2,9 +2,9 @@
 // 界面组件（JobRow、Detail、Composer）只管画，判断都在这里，方便和旧界面（ui/js/page-downloads.js）逐条对照。
 import { decimal, lang, N_, t, tAny } from "@/i18n";
 import { siteLabel } from "@/lib/detect";
-import { dur, home, mb } from "@/lib/format";
+import { clock, dur, home, mb } from "@/lib/format";
 import { MOVIES_CAPTAE } from "@/lib/os";
-import type { Job, Settings } from "@/lib/types";
+import type { Job, Section, Settings } from "@/lib/types";
 import type { Step } from "@/parts";
 
 export type Tab = "run" | "done" | "fail";
@@ -77,7 +77,8 @@ export const untitled = (j: Job) => !!j.untitled || !j.title || j.title === j.sr
 
 export const isHls = (j: Job) => j.eng === "M3U8";
 
-export const progress = (j: Job) => (j.size > 0 ? Math.min(1, j.got / j.size) : 0);
+/** 下载进度 0–1。图集按张算（每张多大事先不知道） */
+export const progress = (j: Job) => (j.gallery ? (j.gallery.n ? Math.min(1, j.gallery.done / j.gallery.n) : 0) : j.size > 0 ? Math.min(1, j.got / j.size) : 0);
 
 /** 剩余时间：26 秒 / 3 分 12 秒；速度为 0 时不显示 */
 export function etaOf(j: Job): string {
@@ -113,8 +114,11 @@ export const variantName = (j: Job) => (j.vars?.[j.vIdx] ?? j.vars?.[0])?.p ?? "
 
 /** 保存到哪：已经有文件就用文件所在的文件夹，否则用设置里的，再否则按类型（系统文件夹的叫法，docs/I18N.md 8.3；Windows、Linux 是「视频」） */
 export function saveDirOf(j: Job, s: Settings | null): string {
+  // 图集的 path 就是放图的那个文件夹（「图片 › Captae › 帖子标题」），不截掉一层
+  if (j.path && j.gallery) return home(j.path);
   if (j.path) return home(j.path.replace(/[/\\][^/\\]*$/, ""));
   if (s?.saveDir) return home(s.saveDir);
+  if (j.gallery) return t("图片 › Captae");
   return j.audio ? t("音乐 › Captae") : t(MOVIES_CAPTAE);
 }
 
@@ -144,6 +148,13 @@ function flowOf(j: Job, s: Settings | null): Flow {
     return {
       names: [t("读取直播信息"), t("录制§步骤名"), t("整理成能播放的文件"), t("放进素材库")],
       subs: [isHls(j) ? j.src.split("/")[0] : site, undefined, undefined, dir],
+      at: { probe: 0, pick: 0, dl: 1, merge: 2, post: 2 },
+    };
+  // 图集：读帖子、一张一张下原图、放进素材库（每张一条，同一个来源）
+  if (j.gallery)
+    return {
+      names: [t("读取帖子"), t("下载原图"), t("放进素材库")],
+      subs: [site, j.gallery.live ? t("{n}张，其中{live}张实况", { n: j.gallery.n, live: j.gallery.live }) : t("{n}张", { n: j.gallery.n }), dir],
       at: { probe: 0, pick: 0, dl: 1, merge: 2, post: 2 },
     };
   if (isHls(j))
@@ -179,7 +190,8 @@ export function stepsOf(j: Job, s: Settings | null, fresh: [number, number] | nu
         st = "err";
         sub = j.fail?.message || j.err || t("没有成功");
       } else if (j.state === "queue") sub = j.boost ? t("正在开始…") : t("排队中 · 最多同时下载{n}个", { n: s?.concurrency ?? 3 });
-      else if (j.state === "pause") sub = j.choose ? t("选好要下载的视频后继续") : t("已暂停 · 已下载的{size}会保留", { size: mb(j.got) });
+      // 重新打开 Captae 后恢复出来的暂停任务不记已下载多少（core queue.rs restore_queue），got 是 0：不写「已下载的 0 MB」，点继续照样接着下
+      else if (j.state === "pause") sub = j.choose ? t("选好要下载的视频后继续") : j.got > 0 ? t("已暂停 · 已下载的{size}会保留", { size: mb(j.got) }) : t("已暂停 · 已下载的部分会保留");
       else if (j.phase === "probe") sub = t("正在打开网页");
       else if (j.phase === "pick") sub = t("选一个清晰度，倒计时结束自动用{quality}", { quality: variantName(j) });
       else if (j.live && (j.phase === "merge" || j.phase === "post")) sub = j.rec?.interrupted ? t("上次退出时还在录，正在整理录到的部分") : t("正在保存录到的部分");
@@ -286,6 +298,41 @@ export const FMT: Record<FmtChoice, { label: string; req: FmtReq }> = {
   flac: { label: N_("只要声音 · FLAC"), req: { quality: null, format: "FLAC", audio_only: true } },
 };
 /** 保存格式的名字（按当前语言）；「MP4 · 1080p」这种没有要翻的，原样 */
-export const fmtLabel = (k: FmtChoice) => tAny(FMT[k].label);
+export const fmtLabel = (k: FmtChoice) => tAny(FMT[k]?.label ?? k);
 export const MAIN_FMTS: FmtChoice[] = ["best", "1080p", "720p", "mp3"];
 export const MORE_FMTS: FmtChoice[] = ["webm", "mkv", "keep", "aac", "flac"];
+
+/* ---------------- 只下一段（issue #4） ---------------- */
+
+/** 读一个时间：「83」「83.5」「1:23」「01:02:03」「1:23.5」，全角冒号也认。空的、读不了返回 null。
+ *  和后端 model.rs 的 Section::parse_time 一样：只有最后一节能带小数，分、秒不超过 59 */
+export function parseTime(s: string): number | null {
+  const parts = s.trim().split(/[:：]/);
+  if (!s.trim() || parts.length > 3) return null;
+  let total = 0;
+  for (let i = 0; i < parts.length; i++) {
+    const p = parts[i].trim();
+    const last = i === parts.length - 1;
+    if (!(last ? /^\d+(\.\d*)?$/ : /^\d+$/).test(p)) return null;
+    const v = Number(p);
+    if (i > 0 && v >= 60) return null;
+    total = total * 60 + v;
+  }
+  return isFinite(total) ? total : null;
+}
+
+/** 时间写回输入框：整数秒写「1:23」，带小数的最多保留两位「1:23.5」「1:23.25」。
+ *  先整体四舍五入到百分之一秒再拆：59.996 写成「1:00」，不会拆出「0:59.100」这种再读回来变了值的写法 */
+export function timeText(s: number): string {
+  const cs = Math.round(s * 100);
+  const whole = Math.floor(cs / 100);
+  const frac = String(cs % 100).padStart(2, "0").replace(/0+$/, "");
+  const base = clock(whole) || "0:00";
+  return frac ? `${base}.${frac}` : base;
+}
+
+/** 给人看的时间段：「1:23–4:56」「1:23–结尾」（和后端 Section::label 一样） */
+export function sectionLabel(sec: Section): string {
+  const tt = (x: number) => (x < 0.5 ? "0:00" : clock(x));
+  return sec.end != null ? `${tt(sec.start)}–${tt(sec.end)}` : t("{start}–结尾", { start: tt(sec.start) });
+}

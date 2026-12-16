@@ -162,6 +162,18 @@ pub static SITES: &[Site] = &[
         featured: false,
         logout_also: &[],
     },
+    // 腾讯元宝：微信视频号的分享链接借它来解析（channels.rs，2026-11-30）。登录状态是 hy_token
+    Site {
+        id: "yuanbao",
+        name: crate::tr_key!("腾讯元宝"),
+        domains: &["yuanbao.tencent.com"],
+        login_cookies: &["hy_token"],
+        login_url: "https://yuanbao.tencent.com/",
+        gain: crate::tr_key!("用来下微信视频号。元宝账号有被封的先例，建议用不常用的号"),
+        // 设置里默认列出来：要下视频号的人从这里先登录，也看得到那句提醒
+        featured: true,
+        logout_also: &[],
+    },
 ];
 
 /// 登录存储的 UUID（WKWebsiteDataStore(forIdentifier:)，所有网站共用这一个）。
@@ -202,6 +214,10 @@ pub fn site_by_id(id: &str) -> Option<&'static Site> {
 
 /// 链接属于哪个内置网站
 pub fn site_of(url: &str) -> Option<&'static Site> {
+    // 微信视频号的分享链接要的是腾讯元宝的登录（channels.rs）：任务带元宝的登录状态，「登录」按钮打开元宝
+    if crate::channels::is_share(url) {
+        return SITES.iter().find(|s| s.id == "yuanbao");
+    }
     let h = host_of(url)?;
     SITES.iter().find(|s| s.domains.iter().any(|d| host_under(&h, d)))
 }
@@ -589,6 +605,10 @@ pub enum Plan {
 /// - `needed`：这个任务报过 need_login / need_verify（YouTube 只有这时才带）
 /// - `browser`：设置里「也读取浏览器里的登录状态」选的浏览器（空 = 关）
 pub fn plan(url: &str, page_url: Option<&str>, has_ext: bool, needed: bool, logins: &Logins, browser: &str) -> Plan {
+    // 视频号分享链接只认 Captae 里登录的元宝（插件带来的是 qq.com 的 cookie，没用）
+    if crate::channels::is_share(url) {
+        return logins.get("yuanbao").map(|r| Plan::Store(r.site.clone())).unwrap_or(Plan::None);
+    }
     let youtube = is_youtube(url) || page_url.is_some_and(is_youtube);
     if youtube && !needed {
         return Plan::None;
@@ -614,6 +634,61 @@ pub fn available(url: &str, page_url: Option<&str>, has_ext: bool, logins: &Logi
 pub trait Store: Send + Sync + 'static {
     /// 和这些域名有关的 cookies（域名本身、子域名、上级域名的；见 [`Cookie::related_to`]）
     fn cookies(&self, domains: Vec<String>) -> futures_util::future::BoxFuture<'static, Result<Vec<Cookie>>>;
+}
+
+// ------------------------------------------------------------------ 在浏览器里登录
+
+/// 「在浏览器里登录」（登录窗口工具条上的按钮，docs/DESIGN.md 5.1）：Captae 的内嵌网页用不了通行密钥和浏览器里存的密码
+/// （macOS 只给拿到授权的浏览器开放通行密钥，密码自动填充是 Safari 自己的），所以改在装了 Captae 插件的浏览器里登录，
+/// 插件把浏览器里这个网站的 cookies 交回来，桌面端写进登录存储。
+///
+/// 登录窗口在桌面端，由桌面端实现、启动时登记（命令行、MCP 自己起的进程没有，这时插件收到 `LOGIN_GONE`）。
+/// 令牌是桌面端每次切到浏览器时新生成的，只认最新的一个；插件只能拿令牌来问，不能自己发起
+pub trait Handoff: Send + Sync + 'static {
+    /// 插件的过渡页拿着令牌来报到：回 `{site, name, url, domains}`（要打开的登录页、要交哪些域名的 cookies）
+    fn begin(&self, token: String) -> futures_util::future::BoxFuture<'static, Result<serde_json::Value>>;
+    /// 插件交来浏览器里这几个域名的 cookies（整份，不是变了的那几个）：回 `{done}`，done 为真表示这一次已经登录好、结束了
+    fn cookies(&self, token: String, cookies: Vec<BrowserCookie>) -> futures_util::future::BoxFuture<'static, Result<serde_json::Value>>;
+}
+
+static HANDOFF: std::sync::RwLock<Option<Arc<dyn Handoff>>> = std::sync::RwLock::new(None);
+
+/// 桌面端启动时登记
+pub fn set_handoff(h: Arc<dyn Handoff>) {
+    *HANDOFF.write().unwrap() = Some(h);
+}
+
+pub fn handoff() -> Option<Arc<dyn Handoff>> {
+    HANDOFF.read().unwrap().clone()
+}
+
+/// 令牌对不上（这一次已经结束、点了「回到这里登录」、换了别的网站，或者 Captae 重新打开过）
+pub fn handoff_gone() -> anyhow::Error {
+    crate::errors::coded("LOGIN_GONE", crate::tr!("这次登录已经结束了"))
+}
+
+/// 插件交来的浏览器 cookie：`chrome.cookies.getAll` 的结果原样传过来，比 [`Cookie`] 多一个 SameSite（写进登录存储时照原样）
+#[derive(Debug, Clone, Deserialize)]
+pub struct BrowserCookie {
+    #[serde(flatten)]
+    pub cookie: Cookie,
+    /// no_restriction / lax / strict / unspecified
+    #[serde(default, rename = "sameSite")]
+    pub same_site: Option<String>,
+}
+
+/// 「在浏览器里登录」要从浏览器拿哪些域名的 cookies：这个网站的域名，加上退出时也要清的（YouTube 是用 Google 账号登录的，google.com 的也要）
+pub fn handoff_domains(key: &str) -> Vec<String> {
+    let mut v = key_domains(key);
+    if let Some(s) = site_by_id(key) {
+        v.extend(s.logout_also.iter().map(|d| d.to_string()));
+    }
+    v
+}
+
+/// 只留和这些域名有关的、能安全写进存储的（插件那边已经按域名挑过，这里再挑一次：桌面端只信自己定的域名）
+pub fn keep_related(cookies: Vec<BrowserCookie>, domains: &[String]) -> Vec<BrowserCookie> {
+    cookies.into_iter().filter(|c| c.cookie.writable() && domains.iter().any(|d| c.cookie.related_to(d))).collect()
 }
 
 /// 桌面端从 WebView2 读到的、网站那块实际用的 User-Agent（Windows 上不改它，见 [`login_user_agent`]）
@@ -1282,5 +1357,28 @@ mod tests {
         assert!(ck("cf_clearance", "b", ".example.com").related_to("video.example.com"));
         assert!(!ck("a", "b", "example.com").related_to("video.example.com"));
         assert!(host_under("a.b.example.com", "example.com") && !host_under("badexample.com", "example.com"));
+    }
+
+    /// 在浏览器里登录：插件原样交来 chrome.cookies.getAll 的结果，桌面端只留这个网站的
+    #[test]
+    fn browser_cookies_for_handoff() {
+        let raw = serde_json::json!([
+            {"name": "SAPISID", "value": "v1", "domain": ".youtube.com", "path": "/", "secure": true, "httpOnly": false, "hostOnly": false,
+             "expirationDate": 4102444800.5, "sameSite": "unspecified", "session": false, "storeId": "0"},
+            {"name": "SID", "value": "v2", "domain": ".google.com", "path": "/", "secure": true, "httpOnly": true, "hostOnly": false, "sameSite": "lax"},
+            {"name": "x", "value": "v3", "domain": ".evil.example", "path": "/"},
+            {"name": "bad", "value": "a\nb", "domain": ".youtube.com"},
+        ]);
+        let v: Vec<BrowserCookie> = serde_json::from_value(raw).unwrap();
+        assert_eq!(v[0].cookie.expires, Some(4_102_444_800));
+        assert_eq!(v[1].same_site.as_deref(), Some("lax"));
+        assert!(v[1].cookie.http_only && v[1].cookie.expires.is_none());
+        // YouTube 连 Google 的一起要；别的域名、写不进存储的不要
+        let d = handoff_domains("youtube");
+        assert!(d.contains(&"youtube.com".to_string()) && d.contains(&"google.com".to_string()));
+        let kept: Vec<String> = keep_related(v, &d).into_iter().map(|c| c.cookie.name).collect();
+        assert_eq!(kept, ["SAPISID", "SID"]);
+        assert_eq!(handoff_domains("host:video.example.com"), ["video.example.com"]);
+        assert_eq!(crate::errors::code_in(&handoff_gone()), Some("LOGIN_GONE"));
     }
 }

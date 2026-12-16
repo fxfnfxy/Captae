@@ -117,10 +117,17 @@ pub fn download_args(req: &AddRequest, out_dir: &Path, tmp: &Path, ffmpeg: Optio
         "-P".into(),
         format!("temp:{}", tmp.display()),
         "-o".into(),
-        "%(title).150B.%(ext)s".into(),
+        out_template(req.section.as_ref(), None),
         "-f".into(),
         format_selector(req, no_watermark, shape.vertical),
     ];
+    if let Some(sec) = req.section.filter(|_| !shape.image) {
+        // 只下一段：yt-dlp 交给 ffmpeg 从网址里截（不整个下完）。精确剪切时在剪切点补关键帧（要重新编码，慢）
+        a.extend(["--download-sections".into(), sec.ytdlp()]);
+        if sec.precise {
+            a.push("--force-keyframes-at-cuts".into());
+        }
+    }
     if let Some(f) = ffmpeg {
         a.push("--ffmpeg-location".into());
         a.push(f.display().to_string());
@@ -158,7 +165,21 @@ pub fn download_args(req: &AddRequest, out_dir: &Path, tmp: &Path, ffmpeg: Optio
         // DASH / HLS 分段站点：同时下几段，跟着「下载加速」走
         a.extend(["-N".into(), (n / 2).clamp(1, 8).to_string()]);
     }
-    if let Some((aria, n)) = use_aria2 {
+    // 录直播不加（0.5.0 发版前审查低-1）：直播流没有总长度，按块发 Range 服务器可能回 206 / 416，录到一半就停；aria2 那边录直播本来就关掉了
+    let bilibili_chunked = req.section.is_none()
+        && !shape.image
+        && !req.record_live
+        && is_bilibili_url(&req.url)
+        && !req.raw_args.as_ref().is_some_and(|args| {
+            args.iter().any(|arg| arg == "--http-chunk-size" || arg.starts_with("--http-chunk-size="))
+        })
+        && !req.headers.keys().any(|key| key.eq_ignore_ascii_case("Range"));
+    if bilibili_chunked {
+        // 部分 B 站 CDN 要求媒体请求带 Range（yt-dlp #17847），用 8 MiB 分块让第一请求也带上。
+        a.extend(["--http-chunk-size".into(), "8388608".into()]);
+    }
+    // 只下一段时 yt-dlp 用 ffmpeg 下，不交给 aria2c
+    if let Some((aria, n)) = use_aria2.filter(|_| req.section.is_none() || shape.image) {
         a.extend([
             "--downloader".into(),
             format!("{}", aria.display()),
@@ -167,6 +188,10 @@ pub fn download_args(req: &AddRequest, out_dir: &Path, tmp: &Path, ffmpeg: Optio
             "--downloader-args".into(),
             format!("aria2c:-x{n} -s{n} -k1M"),
         ]);
+        if bilibili_chunked {
+            // B 站拆开的音视频常是独立的 HTTPS 文件，dash:native 管不到；分块要用原生 HTTP 下载器。
+            a.extend(["--downloader".into(), "http:native".into()]);
+        }
     }
     for (k, v) in &req.headers {
         a.push("--add-headers".into());
@@ -176,6 +201,19 @@ pub fn download_args(req: &AddRequest, out_dir: &Path, tmp: &Path, ffmpeg: Optio
         a.extend(raw.iter().cloned());
     }
     a
+}
+
+/// 输出文件名。只下一段时在标题后面加上这一段的时间，和素材库剪辑的片段一样（「标题 1.23-4.56.mp4」）。
+/// 没写结束时间时用视频的时长 `dur`（读取信息时拿到的），还不知道就只写开始
+pub fn out_template(sec: Option<&crate::model::Section>, dur: Option<f64>) -> String {
+    match sec {
+        Some(s) => {
+            let end = s.end.or(dur).map(crate::ffmpeg::trim_label).unwrap_or_default();
+            // 文件名里的 % 是 yt-dlp 模板的记号；trim_label 只有数字、点和逗号，不用转义
+            format!("%(title).150B {}-{end}.%(ext)s", crate::ffmpeg::trim_label(s.start))
+        }
+        None => "%(title).150B.%(ext)s".into(),
+    }
 }
 
 // ------------------------------------------------------------------ 读取信息
@@ -202,8 +240,12 @@ pub enum Probed {
     /// 单个视频。`raw` 是 yt-dlp 的原始 JSON（下载时 `--load-info-json` 用）；
     /// `extra` 是读取时额外加过的参数（YouTube 换了客户端），下载时照用
     Video { info: MediaInfo, raw: Value, playlist: Option<PlaylistRef>, extra: Vec<String> },
-    /// 播放列表、多视频帖子：等用户选条目
-    List { title: Option<String>, entries: Vec<Entry> },
+    /// 播放列表、多视频帖子：等用户选条目。`id` 是列表本身的编号（Instagram 多图帖子是帖子的短编号，插件拿它比对是不是这条帖子）
+    List { title: Option<String>, entries: Vec<Entry>, id: Option<String> },
+    /// 图集（小红书图文笔记、抖音图集）：不走 yt-dlp，engine/gallery.rs 一张一张下
+    Gallery(crate::engine::gallery::Gallery),
+    /// 微信视频号的分享链接：借元宝解析出来的直链和解密种子（channels.rs），queue.rs 的 run_channels 下
+    Channels(crate::channels::Video),
 }
 
 pub fn is_youtube(url: &str) -> bool {
@@ -240,6 +282,12 @@ pub fn youtube_list_of(url: &str) -> Option<PlaylistRef> {
         return None;
     }
     Some(PlaylistRef { url: format!("https://www.youtube.com/playlist?list={id}"), id, count: None, index: None })
+}
+
+fn is_bilibili_url(url: &str) -> bool {
+    let Ok(u) = url::Url::parse(url.trim()) else { return false };
+    let host = u.host_str().unwrap_or("").to_ascii_lowercase();
+    host == "bilibili.com" || host.ends_with(".bilibili.com") || host == "b23.tv"
 }
 
 /// B 站多 P 视频：链接里没写 `?p=` 时把各 P 都列出来让用户选（FIXES 第 18 项）；写了就只读那一 P
@@ -446,7 +494,13 @@ pub async fn probe_url(tools: &Toolbox, http: &reqwest::Client, r: &ProbeReq<'_>
         tracing::info!("10 分钟内读过 {}，直接用上次读到的信息", r.url);
         return Ok(v);
     }
-    let v = probe_url_uncached(tools, http, r).await?;
+    let v = match probe_url_uncached(tools, http, r).await {
+        // 小红书的图文笔记：没有 Captae 里的小红书登录状态时交给了 yt-dlp，它只会说是图片帖；登录了 Captae 就能下（xiaohongshu.rs）
+        Err(f) if f.reason.as_deref() == Some("image_post") && (crate::xiaohongshu::note_id(r.url).is_some() || crate::xiaohongshu::is_short(r.url)) => {
+            return Err(errors::by_code(errors::ErrorCode::NeedLogin, r.url, format!("xiaohongshu image note needs sign-in in Captae: {}", f.raw)));
+        }
+        x => x?,
+    };
     if let Some(k) = key {
         probe_remember(k, &v);
     }
@@ -455,6 +509,11 @@ pub async fn probe_url(tools: &Toolbox, http: &reqwest::Client, r: &ProbeReq<'_>
 
 async fn probe_url_uncached(tools: &Toolbox, http: &reqwest::Client, r: &ProbeReq<'_>) -> std::result::Result<Probed, Failure> {
     if errors::is_wechat_channels(r.url) {
+        // 分享链接：借 Captae 里登录的腾讯元宝解析（任务带的就是元宝的登录状态，login::site_of）；网页版地址拿不到视频
+        if crate::channels::is_share(r.url) {
+            let jar = r.auth.map(|a| a.jar()).unwrap_or_else(|| crate::login::Auth::default().jar());
+            return crate::channels::resolve(http, r.url, &jar, r.note).await.map(Probed::Channels);
+        }
         return Err(errors::wechat_channels(r.url));
     }
     // 跳转包装先拆开：YouTube 的 /redirect?q=、lnkd.in 的提示页……（FIXES 第 11 项）
@@ -465,7 +524,11 @@ async fn probe_url_uncached(tools: &Toolbox, http: &reqwest::Client, r: &ProbeRe
         }
         None => crate::detect::canonical(r.url),
     };
-    // 抖音的视频：yt-dlp 读不了，从看不见的网页里读（只有桌面端有，见 douyin.rs）
+    // 小红书的图文笔记：读网页里的笔记数据，读成图集（xiaohongshu.rs）；视频笔记照旧交给 yt-dlp
+    if let Some(res) = crate::xiaohongshu::probe(http, &start, r.auth.map(|a| a.jar()).as_ref()).await {
+        return res.map(Probed::Gallery);
+    }
+    // 抖音的视频、图集：yt-dlp 读不了，从看不见的网页里读（只有桌面端有，见 douyin.rs）
     if let Some(res) = crate::douyin::probe(http, &start, r.note).await {
         return res;
     }
@@ -502,7 +565,8 @@ async fn probe_url_uncached(tools: &Toolbox, http: &reqwest::Client, r: &ProbeRe
                     };
                     return Ok(Probed::Video { info, raw, playlist, extra });
                 }
-                Interp::Done(Probed::List { title, mut entries }) => {
+                Interp::Done(g @ (Probed::Gallery(_) | Probed::Channels(_))) => return Ok(g),
+                Interp::Done(Probed::List { title, mut entries, id }) => {
                     if bilibili_parts(&url) {
                         name_bilibili_parts(http, &url, &mut entries).await;
                     }
@@ -510,7 +574,7 @@ async fn probe_url_uncached(tools: &Toolbox, http: &reqwest::Client, r: &ProbeRe
                         Some(c) => Some(tr!("{channel} · 频道里最新的视频", channel = c)),
                         None => title,
                     };
-                    return Ok(Probed::List { title, entries });
+                    return Ok(Probed::List { title, entries, id });
                 }
                 // YouTube 频道主页：「条目」是 Videos / Live / Shorts 几个标签页，改读「视频」标签（FIXES 第 14 项）
                 Interp::Tab { url: u, channel: c, label } if !followed => {
@@ -1027,7 +1091,8 @@ fn interpret(v: Value, url: &str, item: Option<u32>, record_live: bool) -> std::
         return Err(Failure::new(ErrorCode::NoMedia, tr!("这个列表里没有视频"), "playlist has no entries"));
     }
     let title = v.get("title").and_then(Value::as_str).map(str::to_string);
-    Ok(Interp::Done(Probed::List { title, entries: entries_from(&entries, url) }))
+    let id = v.get("id").and_then(Value::as_str).map(str::to_string);
+    Ok(Interp::Done(Probed::List { title, entries: entries_from(&entries, url), id }))
 }
 
 /// 列表条目 → 界面上的条目。还没解析的（`_type: url`）直接下它自己的地址；
@@ -1162,16 +1227,16 @@ async fn run_download(ctx: &Ctx, url: &str, info_json: Option<&Path>, out_dir: &
     let aria = if ctx.settings.ytdlp_use_aria2 && !live { ctx.tools.path(Tool::Aria2).ok() } else { None };
     req.threads = req.threads.or(Some(ctx.settings.threads));
     let mut args = download_args(&req, out_dir, tmp, ffmpeg.as_deref(), aria.as_deref().map(|p| (p, ctx.settings.threads)), no_watermark, shape, remux);
+    // 只下一段、没写结束时间：文件名里的结束时间用读取信息时拿到的时长
+    if let (Some(sec), Some(i)) = (req.section.filter(|s| s.end.is_none()), args.iter().position(|x| x == "-o")) {
+        args[i + 1] = out_template(Some(&sec), snap.meta.as_ref().and_then(|m| m.duration));
+    }
     // 读取信息时 YouTube 换过客户端：信息过期重新解析时也用那一组
     args.extend(snap.probe_args.iter().cloned());
     // 登录状态：临时 cookies 文件只给这一次的 yt-dlp 用，yt-dlp 退出后 `_cookies` 被丢掉时删掉（取消时也一样）
     let (auth_args, _cookies) = ctx.auth.ytdlp()?;
     let mut c = ctx.tools.command(Tool::YtDlp)?;
     c.args(&args).args(auth_args);
-    // 交给安装包里的 aria2c 下载时，aria2c 继承 yt-dlp 的环境变量：一样告诉它 OpenSSL 模块在哪（见 tools::aria2_modules）
-    if let Some(m) = aria.as_deref().and_then(crate::tools::aria2_modules) {
-        c.env("OPENSSL_MODULES", m);
-    }
     match info_json {
         Some(p) => c.arg("--load-info-json").arg(p),
         None => c.arg(url),
@@ -1204,6 +1269,9 @@ async fn run_download(ctx: &Ctx, url: &str, info_json: Option<&Path>, out_dir: &
     let mut last_emit = std::time::Instant::now() - std::time::Duration::from_secs(1);
     let mut file: Option<PathBuf> = None;
     let mut merging_logged = false;
+    // 一行进度都没有：yt-dlp 看到保存位置里已经有同名的成品，直接跳过（它这时什么都不打印，只给出路径），见下面 reused
+    let mut saw_progress = false;
+    let started = std::time::SystemTime::now();
     let mut lines = BufReader::new(stdout).lines();
     // 录直播点了「停止并保存」：给 yt-dlp 发 SIGINT（Windows 是往它的控制台发 Ctrl-C，见 tools::interrupt），让它自己收尾，最多等到这个时刻
     let mut stop_by: Option<tokio::time::Instant> = None;
@@ -1236,6 +1304,7 @@ async fn run_download(ctx: &Ctx, url: &str, info_json: Option<&Path>, out_dir: &
         let Some(l) = next else { break };
         match parse_line(&l) {
             Line::Progress { status, got, total, fmt } => {
+                saw_progress = true;
                 let e = per_fmt.entry(fmt).or_insert((0.0, 0.0));
                 e.0 = got;
                 if let Some(t) = total {
@@ -1314,6 +1383,12 @@ async fn run_download(ctx: &Ctx, url: &str, info_json: Option<&Path>, out_dir: &
         return Err(errors::classify(&stderr, url).into());
     }
     let path = file.ok_or_else(|| anyhow!(tr!("yt-dlp 没有返回文件路径")))?;
+    // 同一个链接下到同一个文件夹、成品已经在了：yt-dlp 不重下，直接给出那个文件（0.4.0 起就这样）。
+    // 原来任务记录里什么都没写，零点几秒就「完成」，看着像出错（0.5.0 发版前 Devin Windows BL2）：写一句说清楚。
+    // 用了 --no-mtime，这次写出来的文件修改时间一定在开始之后，所以早于开始的就是原来就在的
+    if !saw_progress && std::fs::metadata(&path).and_then(|m| m.modified()).is_ok_and(|t| t < started) {
+        ctx.h.update(|j| j.log(tr!("保存位置里已经有这个文件（之前下过），没有重新下载，直接用它")));
+    }
     Ok(Output { path, format_done: true })
 }
 
@@ -1412,7 +1487,7 @@ mod tests {
                 {"id": "2", "title": "Higgsfield - post #2", "duration": 8.0, "webpage_url": "https://twitter.com/higgsfield/status/2108384911245869197", "formats": [{"url": "https://video.twimg.com/b.mp4"}]}
             ]});
         let u = "https://x.com/higgsfield/status/2108384911245869197";
-        let Ok(Interp::Done(Probed::List { title, entries })) = interpret(tweet.clone(), u, None, false) else { panic!() };
+        let Ok(Interp::Done(Probed::List { title, entries, .. })) = interpret(tweet.clone(), u, None, false) else { panic!() };
         assert_eq!(title.as_deref(), Some("Higgsfield - post"));
         assert_eq!(entries.len(), 2);
         assert_eq!((entries[1].n, entries[1].item, entries[1].dur), (2, Some(2), Some(8.0)));
@@ -1524,7 +1599,6 @@ mod tests {
     #[tokio::test]
     async fn probe_with_login_cleans_up() {
         use crate::login::{Auth, Cookie};
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let seen = dir.path().join("seen.txt");
         // 假的 yt-dlp：记下 --cookies 文件的权限、内容和位置，再报一个带着 cookie 值的错
@@ -1535,8 +1609,7 @@ mod tests {
              echo 'ERROR: [BiliBili] 1: HTTP Error 403: Forbidden (sent SESSDATA=sess-secret-1)' >&2\nexit 1\n",
             seen.display()
         );
-        std::fs::write(&fake, script).unwrap();
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::tools::testkit::write_script(&fake, &script);
         let s = crate::config::Settings { ytdlp_path: fake.display().to_string(), proxy_mode: "none".into(), ..Default::default() };
         let tools = Toolbox::from_settings(&s, None, None);
         let ck = Cookie { name: "SESSDATA".into(), value: "sess-secret-1".into(), domain: ".bilibili.com".into(), path: "/".into(), secure: true, http_only: true, host_only: false, expires: None };
@@ -1698,6 +1771,67 @@ mod tests {
         assert!(Shape::of(Some(&pic)).image && !Shape::of(None).image);
     }
 
+    fn bilibili_test_args(req: &AddRequest, shape: Shape, aria: Option<(&Path, u32)>) -> Vec<String> {
+        download_args(req, Path::new("/o"), Path::new("/o/.captae-tmp/x"), None, aria, false, shape, true)
+    }
+
+    #[test]
+    fn args_bilibili_chunk_size() {
+        for url in ["https://www.bilibili.com/video/BV1LpD3YsETa?p=2", "https://BILIBILI.COM/video/BV1LpD3YsETa", "https://B23.TV/abc"] {
+            let r = AddRequest { url: url.into(), ..Default::default() };
+            let a = bilibili_test_args(&r, Shape::default(), None);
+            assert!(a.windows(2).any(|w| w == ["--http-chunk-size", "8388608"]), "{url}");
+        }
+    }
+
+    #[test]
+    fn args_other_sites_have_no_chunk_size() {
+        for url in ["https://www.youtube.com/watch?v=mC73amqYFpQ", "https://x.com/bilibili.com", "https://notbilibili.com/video/BV1LpD3YsETa", "https://bilibili.com.example.org/", "invalid url"] {
+            let r = AddRequest { url: url.into(), ..Default::default() };
+            let a = bilibili_test_args(&r, Shape::default(), Some((Path::new("/bin/aria2c"), 8)));
+            assert!(!a.iter().any(|v| v == "--http-chunk-size" || v == "http:native"), "{url}");
+        }
+    }
+
+    #[test]
+    fn args_bilibili_respect_chunk_size_and_range_overrides() {
+        let mut r = AddRequest { url: "https://b23.tv/abc".into(), ..Default::default() };
+        for raw in [vec!["--http-chunk-size".into(), "2M".into()], vec!["--http-chunk-size=2M".into()]] {
+            r.raw_args = Some(raw.clone());
+            let a = bilibili_test_args(&r, Shape::default(), None);
+            assert!(a.ends_with(&raw));
+            assert!(!a.iter().any(|v| v == "8388608"));
+        }
+        r.raw_args = None;
+        r.headers.insert("rAnGe".into(), "bytes=0-".into());
+        let a = bilibili_test_args(&r, Shape::default(), None);
+        assert!(a.windows(2).any(|w| w == ["--add-headers", "rAnGe:bytes=0-"]));
+        assert!(!a.iter().any(|v| v == "--http-chunk-size"));
+    }
+
+    #[test]
+    fn args_bilibili_skip_chunk_size_for_sections_and_images() {
+        let mut r = AddRequest { url: "https://b23.tv/abc".into(), ..Default::default() };
+        let a = bilibili_test_args(&r, Shape { image: true, ..Shape::default() }, None);
+        assert!(!a.iter().any(|v| v == "--http-chunk-size"));
+        r.section = crate::model::Section::parse("0-10", false);
+        assert!(r.section.is_some());
+        let a = bilibili_test_args(&r, Shape::default(), None);
+        assert!(!a.iter().any(|v| v == "--http-chunk-size"));
+        // 录直播也不加
+        let live = AddRequest { url: "https://live.bilibili.com/21452505".into(), record_live: true, ..Default::default() };
+        let a = bilibili_test_args(&live, Shape::default(), None);
+        assert!(!a.iter().any(|v| v == "--http-chunk-size" || v == "http:native"));
+    }
+
+    #[test]
+    fn args_bilibili_chunk_size_uses_native_http_with_aria2_enabled() {
+        let r = AddRequest { url: "https://b23.tv/abc".into(), ..Default::default() };
+        let a = bilibili_test_args(&r, Shape::default(), Some((Path::new("/bin/aria2c"), 8)));
+        assert!(a.windows(2).any(|w| w == ["--downloader", "http:native"]));
+        assert!(a.windows(2).any(|w| w == ["--downloader", "m3u8,dash:native"]));
+    }
+
     /// giphy-1d28e6：媒体地址看到 Accept: text/html 就回网页
     #[test]
     fn giphy_accept() {
@@ -1711,6 +1845,33 @@ mod tests {
         let mut yt = json!({"url": "https://rr3---sn.googlevideo.com/videoplayback", "http_headers": {"Accept": "text/html"}});
         prepare_info(&mut yt);
         assert_eq!(yt["http_headers"]["Accept"], "text/html", "别的网站不动");
+    }
+
+    /// issue #4：只下一段
+    #[test]
+    fn args_section() {
+        use crate::model::Section;
+        let aria = Path::new("/bin/aria2c");
+        let sec = Section { start: 83.0, end: Some(296.0), precise: false };
+        let r = AddRequest { section: Some(sec), ..Default::default() };
+        let a = download_args(&r, Path::new("/o"), Path::new("/o/.captae-tmp/x"), None, Some((aria, 8)), false, Shape::default(), true);
+        let at = |a: &[String], k: &str| a.iter().position(|x| x == k).map(|i| a[i + 1].clone());
+        assert_eq!(at(&a, "--download-sections").as_deref(), Some("*83-296"));
+        assert_eq!(at(&a, "-o").as_deref(), Some("%(title).150B 1.23-4.56.%(ext)s"));
+        assert!(!a.contains(&"--force-keyframes-at-cuts".to_string()));
+        assert!(!a.contains(&"--downloader".to_string()), "只下一段时不交给 aria2c");
+        // 精确剪切
+        let r = AddRequest { section: Some(Section { precise: true, ..sec }), ..Default::default() };
+        let a = download_args(&r, Path::new("/o"), Path::new("/o/.captae-tmp/x"), None, None, false, Shape::default(), true);
+        assert!(a.contains(&"--force-keyframes-at-cuts".to_string()));
+        // 单张图片：没有时间段，照常下
+        let a = download_args(&r, Path::new("/o"), Path::new("/o/.captae-tmp/x"), None, Some((aria, 8)), false, Shape { vertical: false, image: true }, true);
+        assert!(!a.contains(&"--download-sections".to_string()) && a.contains(&"--downloader".to_string()));
+        // 不写结束：文件名用视频的时长，还不知道时只写开始
+        let open = Section { start: 90.0, end: None, precise: false };
+        assert_eq!(out_template(Some(&open), Some(3723.0)), "%(title).150B 1.30-1.02.03.%(ext)s");
+        assert_eq!(out_template(Some(&open), None), "%(title).150B 1.30-.%(ext)s");
+        assert_eq!(out_template(None, Some(10.0)), "%(title).150B.%(ext)s");
     }
 
     #[test]

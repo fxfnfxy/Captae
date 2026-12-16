@@ -65,7 +65,7 @@ pub fn discard_partials() {
 pub struct Scratch(std::path::PathBuf);
 
 /// 中间文件的名字开头。新加一种中间文件时加在这里，`sweep_scratch` 也认
-pub const SCRATCH: [&str; 5] = ["subs-", "share-subs-", "whisper-", "burn-", "preset-"];
+pub const SCRATCH: [&str; 6] = ["subs-", "share-subs-", "whisper-", "burn-", "preset-", "cut-lines-"];
 
 fn is_scratch(p: &std::path::Path) -> bool {
     p.file_name().and_then(|n| n.to_str()).is_some_and(|n| SCRATCH.iter().any(|s| n.starts_with(s)))
@@ -121,6 +121,8 @@ pub struct ExtSeen {
     pub at: i64,
     pub version: Option<String>,
     pub browser: Option<String>,
+    /// 插件会做的事：`login` 是「在浏览器里登录」（login.rs 的 Handoff）。旧版插件不报
+    pub caps: Vec<String>,
 }
 
 /// 插件每分钟打一次招呼，两分钟内见过就算连着。
@@ -133,6 +135,15 @@ pub struct ExtStatus {
     pub last_seen: Option<i64>,
     pub version: Option<String>,
     pub browser: Option<String>,
+    /// 见 [`ExtSeen::caps`]
+    pub caps: Vec<String>,
+}
+
+impl ExtStatus {
+    /// 这个插件会不会「在浏览器里登录」（见过就算，不要求两分钟内：Captae 刚打开时插件还没来打招呼）
+    pub fn can_login(&self) -> bool {
+        self.browser.is_some() && self.caps.iter().any(|c| c == "login")
+    }
 }
 
 impl Tasks {
@@ -170,6 +181,24 @@ pub struct TaskStatus {
     /// 估计还要多少秒，算不出来时为空
     #[serde(skip_serializing_if = "Option::is_none")]
     pub eta: Option<u64>,
+    /// 这个任务是对哪个网页做的（插件按网址下字幕的 subs 任务有）：下载列表那一行显示网站图标
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub src: Option<String>,
+}
+
+tokio::task_local! {
+    /// 正在跑的那个任务（run_task_as 里设）：深处的步骤（ffmpeg.rs 显卡编不了、换回普通编码）不用一路传 Reporter 也能写一句说明
+    static CURRENT: Reporter;
+}
+
+/// 给正在跑的任务写一句说明（进度不变）；不在任务里（命令行直接调、测试）时只记日志
+pub fn note(msg: impl Into<String>) {
+    let msg = msg.into();
+    tracing::info!("{msg}");
+    let _ = CURRENT.try_with(|r| {
+        let p = r.status.lock().unwrap().pct / 100.0;
+        r.progress(p, msg, None);
+    });
 }
 
 #[derive(Clone)]
@@ -190,6 +219,17 @@ impl Reporter {
         self.update(p, None);
     }
 
+    /// 记下这个任务是对哪个网页做的（马上发一次进度事件，界面马上看得到）
+    pub fn source(&self, url: &str) {
+        let s = {
+            let mut s = self.status.lock().unwrap();
+            s.src = Some(url.to_string());
+            s.clone()
+        };
+        self.core.tasks.record(&s);
+        self.core.emit(Event::Task { task: s });
+    }
+
     /// 进度加说明：note 是给人看的一句话，eta 是估计剩余秒数。
     pub fn progress(&self, p: f64, note: impl Into<String>, eta: Option<u64>) {
         self.update(p, Some((note.into(), eta)));
@@ -197,7 +237,9 @@ impl Reporter {
 
     fn update(&self, p: f64, note: Option<(String, Option<u64>)>) {
         let mut last = self.last.lock().unwrap();
-        if last.elapsed().as_millis() < 150 && p < 1.0 {
+        // 说明换了（「正在下载字幕…」→「正在翻译字幕…」）马上报，不和进度一起限频，免得界面一直停在上一句
+        let new_note = note.as_ref().is_some_and(|(n, _)| self.status.lock().unwrap().note.as_deref() != Some(n.as_str()));
+        if last.elapsed().as_millis() < 150 && p < 1.0 && !new_note {
             return;
         }
         *last = std::time::Instant::now();
@@ -246,16 +288,16 @@ impl Core {
     }
 
     /// 插件打了招呼（宿主转来的 hello）。
-    pub fn note_extension(&self, version: Option<String>, browser: Option<String>) {
-        *self.tasks.ext.lock().unwrap() = Some(ExtSeen { at: crate::util::now_ms(), version, browser });
+    pub fn note_extension(&self, version: Option<String>, browser: Option<String>, caps: Vec<String>) {
+        *self.tasks.ext.lock().unwrap() = Some(ExtSeen { at: crate::util::now_ms(), version, browser, caps });
     }
 
     pub fn extension_status(&self) -> ExtStatus {
         let seen = self.tasks.ext.lock().unwrap().clone();
         let now = crate::util::now_ms();
         match seen {
-            Some(s) => ExtStatus { connected: now - s.at <= EXT_ALIVE_MS, last_seen: Some(s.at), version: s.version, browser: s.browser },
-            None => ExtStatus { connected: false, last_seen: None, version: None, browser: None },
+            Some(s) => ExtStatus { connected: now - s.at <= EXT_ALIVE_MS, last_seen: Some(s.at), version: s.version, browser: s.browser, caps: s.caps },
+            None => ExtStatus { connected: false, last_seen: None, version: None, browser: None, caps: vec![] },
         }
     }
 
@@ -265,7 +307,7 @@ impl Core {
         F: FnOnce(Reporter) -> Fut,
         Fut: std::future::Future<Output = Result<serde_json::Value>>,
     {
-        let st = TaskStatus { id, kind: kind.into(), title, asset_id, pct: 0.0, st: "run", result: None, err: None, note: None, eta: None };
+        let st = TaskStatus { id, kind: kind.into(), title, asset_id, pct: 0.0, st: "run", result: None, err: None, note: None, eta: None, src: None };
         self.tasks.record(&st);
         self.emit(Event::Task { task: st.clone() });
         let cancel = CancellationToken::new();
@@ -278,7 +320,7 @@ impl Core {
         };
         // 取消时直接丢掉正在跑的 future：子进程都是 kill_on_drop，需要额外收尾的步骤自己挂 drop guard（写文件的用 Partial）
         let r = tokio::select! {
-            r = f(rep.clone()) => r,
+            r = CURRENT.scope(rep.clone(), f(rep.clone())) => r,
             _ = cancel.cancelled() => Err(anyhow!(CANCELLED)),
         };
         self.tasks.cancels.lock().unwrap().remove(&id);
@@ -417,10 +459,14 @@ mod tests {
         let core = core(dir.path()).await;
         let s = core.extension_status();
         assert!(!s.connected && s.last_seen.is_none());
-        core.note_extension(Some("0.2.0".into()), Some("chrome".into()));
+        core.note_extension(Some("0.2.0".into()), Some("chrome".into()), vec![]);
         let s = core.extension_status();
         assert!(s.connected);
         assert_eq!(s.version.as_deref(), Some("0.2.0"));
+        // 旧版插件不报 caps：不能在浏览器里登录
+        assert!(!s.can_login());
+        core.note_extension(Some("0.3.1".into()), Some("arc".into()), vec!["login".into()]);
+        assert!(core.extension_status().can_login());
         // 太久没打招呼就算断开
         core.tasks.ext.lock().unwrap().as_mut().unwrap().at -= EXT_ALIVE_MS + 1;
         assert!(!core.extension_status().connected);

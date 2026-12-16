@@ -34,6 +34,13 @@ pub struct FocusTarget {
     pub job: Option<u64>,
     /// 下载页，并打开粘贴链接的输入框
     pub paste: bool,
+    /// 在访达（文件管理器）里显示这个后台任务写出来的文件（插件「在访达中显示」下好的字幕）。
+    /// 插件只能指定是哪个任务，不能传路径：路径由下面的 `reveal` 在本机接口里按任务结果填上
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub task: Option<u64>,
+    /// 要在文件管理器里选中的文件（只由本机接口按 `task` 填，不从请求里读）
+    #[serde(skip)]
+    pub reveal: Option<std::path::PathBuf>,
 }
 
 impl FocusTarget {
@@ -49,7 +56,7 @@ impl FocusTarget {
             return Some("/downloads?paste".into());
         }
         match self.page.as_deref() {
-            Some(p @ ("downloads" | "library" | "agent" | "extension")) => Some(format!("/{p}")),
+            Some(p @ ("downloads" | "library" | "subs" | "agent" | "extension")) => Some(format!("/{p}")),
             _ => None,
         }
     }
@@ -227,7 +234,13 @@ async fn probe(State(s): State<AppState>, h: HeaderMap, Json(b): Json<ProbeBody>
     cookies.extend(crate::login::take_cookie_header(&mut headers, &b.url));
     let dir = crate::login::auth_dir(&s.core.paths);
     let p = crate::probe::probe_ext(&s.core.toolbox(), &s.core.http(), &b.url, &headers, cookies, b.user_agent, dir).await.map_err(|e| ApiError(e).into_response())?;
-    Ok(Json(serde_json::to_value(p).unwrap()))
+    let mut v = serde_json::to_value(p).unwrap();
+    // 插件菜单「字幕」里要不要给「翻译成…」：设置里的「AI 模型」填了地址和模型才给
+    let st = s.core.settings();
+    if !v["subs"].is_null() && !st.llm_base_url.trim().is_empty() && !st.llm_model.trim().is_empty() {
+        v["canTranslate"] = json!(true);
+    }
+    Ok(Json(v))
 }
 
 #[derive(Deserialize, Default)]
@@ -238,14 +251,17 @@ struct HelloBody {
     browser: Option<String>,
     /// 宿主看父进程认出来的浏览器（native_host::browsers 的 id）
     detected: Option<String>,
+    /// 插件会做的事（`login`：在浏览器里登录），旧版插件不报（宿主转来的是 null）
+    caps: Option<Vec<String>>,
 }
 
 /// 插件打招呼（每分钟一次），桌面端据此显示「插件已连上 · Arc」。浏览器用宿主认出来的，认不出时用插件自己报的
 async fn hello(State(s): State<AppState>, h: HeaderMap, Json(b): Json<HelloBody>) -> Result<Json<Value>, StatusCode> {
     authed(&s, &h)?;
     let browser = b.detected.filter(|d| !d.is_empty()).or(b.browser);
-    s.core.note_extension(b.version, browser);
-    Ok(Json(json!({"ok": true})))
+    s.core.note_extension(b.version, browser, b.caps.unwrap_or_default());
+    // 带上桌面端的版本：Captae 更新以后，浏览器还开着的旧宿主据此知道自己该退出了（native_host.rs 的 stale）
+    Ok(Json(json!({"ok": true, "version": env!("CARGO_PKG_VERSION")})))
 }
 
 async fn task(State(s): State<AppState>, h: HeaderMap, AxPath(id): AxPath<u64>) -> Result<Json<Value>, StatusCode> {
@@ -255,8 +271,129 @@ async fn task(State(s): State<AppState>, h: HeaderMap, AxPath(id): AxPath<u64>) 
 
 async fn focus(State(s): State<AppState>, h: HeaderMap, body: Option<Json<FocusTarget>>) -> Result<Json<Value>, StatusCode> {
     authed(&s, &h)?;
-    (s.on_focus)(body.map(|b| b.0).unwrap_or_default());
+    let mut t = body.map(|b| b.0).unwrap_or_default();
+    if let Some(id) = t.task {
+        // 只认字幕任务写出来、还在的文件
+        let path = s.core.task(id).filter(|x| x.kind == "subs").and_then(|x| x.result).and_then(|r| r["path"].as_str().map(std::path::PathBuf::from)).filter(|p| p.is_file());
+        match path {
+            Some(p) => t.reveal = Some(p),
+            None => return Err(StatusCode::NOT_FOUND),
+        }
+    }
+    (s.on_focus)(t);
     Ok(Json(json!({"ok": true})))
+}
+
+#[derive(Deserialize)]
+struct WebImportBody {
+    session: String,
+    kind: String,
+    #[serde(default)]
+    meta: crate::web::WebMeta,
+}
+
+/// 插件交来的存网页 / 复刻整站放进素材库（文件已经经宿主写进暂存文件夹，见 web.rs）。
+/// 先回话、在后台挪文件：挪完了回 `{id}`，还在挪回 `{pending: true}`，插件过一会儿再问（同一个会话问几次都行）
+async fn web_import(State(s): State<AppState>, h: HeaderMap, Json(b): Json<WebImportBody>) -> Result<Json<Value>, Response> {
+    authed(&s, &h).map_err(IntoResponse::into_response)?;
+    match s.core.import_web_poll(&b.session, &b.kind, &b.meta, std::time::Duration::from_secs(3)).await {
+        Ok(crate::web::WebImport::Done(id)) => Ok(Json(json!({"id": id}))),
+        Ok(crate::web::WebImport::Pending) => Ok(Json(json!({"pending": true}))),
+        Err(e) => Err(ApiError(e).into_response()),
+    }
+}
+
+#[derive(Deserialize)]
+struct WebOpenBody {
+    id: i64,
+}
+
+/// 打开一个复刻的整站（插件完成卡片上的「打开」、AI 复刻页）：起回放服务，回打开第一页的入口地址 `url`（带访问令牌，插件在浏览器里开），
+/// 另带 `base`、`token`（AI 复刻页读清单、截图时放在 x-captae-token 头里，开工程时自己拼入口地址）
+async fn web_open(State(s): State<AppState>, h: HeaderMap, Json(b): Json<WebOpenBody>) -> Result<Json<Value>, Response> {
+    authed(&s, &h).map_err(IntoResponse::into_response)?;
+    let o = s.core.serve_site(b.id).await.map_err(|e| ApiError(e).into_response())?;
+    Ok(Json(json!({"url": o.start_url(), "base": o.base, "token": o.token})))
+}
+
+/// 素材库里复刻的整站（插件的 AI 复刻页列出来选）
+async fn web_sites(State(s): State<AppState>, h: HeaderMap) -> Result<Json<Value>, Response> {
+    authed(&s, &h).map_err(IntoResponse::into_response)?;
+    let list = s.core.sites().map_err(|e| ApiError(e).into_response())?;
+    Ok(Json(serde_json::to_value(list).unwrap()))
+}
+
+#[derive(Deserialize)]
+struct SiteProjectBody {
+    id: i64,
+    /// 一次新的复刻的第一轮：已有的工程移进废纸篓
+    #[serde(default)]
+    fresh: bool,
+    #[serde(default)]
+    clear: bool,
+    #[serde(default)]
+    files: Vec<crate::web::ProjectFile>,
+    #[serde(default)]
+    copies: Vec<crate::web::ProjectCopy>,
+}
+
+/// 插件的 AI 复刻页写工程（每一轮一次，见 web.rs 的 write_site_project）
+async fn site_project(State(s): State<AppState>, h: HeaderMap, Json(b): Json<SiteProjectBody>) -> Result<Json<Value>, Response> {
+    authed(&s, &h).map_err(IntoResponse::into_response)?;
+    let core = s.core.clone();
+    let n = tokio::task::spawn_blocking(move || core.write_site_project(b.id, b.fresh, b.clear, &b.files, &b.copies))
+        .await
+        .map_err(|e| ApiError(e.into()).into_response())?
+        .map_err(|e| ApiError(e).into_response())?;
+    Ok(Json(json!({"copied": n})))
+}
+
+/// 浏览器插件菜单「字幕」那一节：按网址只下网站上的一条字幕，在后台任务里跑，回 `{task}`，插件轮询 `/v1/tasks/{id}`。
+/// 种类叫 subs（不叫 subtitle）：桌面端下载页把它列成一行；subtitle 是素材库「生成字幕」的，素材库按它认自己的进度
+async fn subs(State(s): State<AppState>, h: HeaderMap, Json(o): Json<crate::subtitle::UrlSubs>) -> Result<Json<Value>, StatusCode> {
+    authed(&s, &h)?;
+    let core = s.core.clone();
+    let title = o.title.clone().filter(|t| !t.trim().is_empty()).unwrap_or_else(|| o.url.clone());
+    // 已经在素材库里的视频：任务记在那条素材上（素材库里看得到进度）
+    let asset = core.lib.find_by_url(&o.url, true).ok().flatten().filter(|a| a.kind == "video").map(|a| a.id);
+    let id = core.new_task_id();
+    tokio::spawn(async move {
+        let c2 = core.clone();
+        let _ = core
+            .run_task_as(id, "subs", title, asset, |rep| async move {
+                rep.source(&o.url);
+                // 进度带一句「现在在做什么」（TaskStatus.note）：下载页那一行、插件卡片照着显示
+                crate::subtitle::from_url(&c2, o, |p, note| rep.progress(p.min(0.99), note, None)).await
+            })
+            .await;
+    });
+    Ok(Json(json!({"task": id})))
+}
+
+#[derive(Deserialize)]
+struct LoginBeginBody {
+    token: String,
+}
+
+/// 在浏览器里登录：插件的过渡页拿着令牌来报到，回 `{site, name, url, domains}`（login.rs 的 Handoff，桌面端实现）
+async fn login_begin(State(s): State<AppState>, h: HeaderMap, Json(b): Json<LoginBeginBody>) -> Result<Json<Value>, Response> {
+    authed(&s, &h).map_err(IntoResponse::into_response)?;
+    let hand = crate::login::handoff().ok_or_else(|| ApiError(crate::login::handoff_gone()).into_response())?;
+    hand.begin(b.token).await.map(Json).map_err(|e| ApiError(e).into_response())
+}
+
+#[derive(Deserialize)]
+struct LoginCookiesBody {
+    token: String,
+    #[serde(default)]
+    cookies: Vec<crate::login::BrowserCookie>,
+}
+
+/// 在浏览器里登录：插件交来浏览器里这个网站的 cookies，回 `{done}`
+async fn login_cookies(State(s): State<AppState>, h: HeaderMap, Json(b): Json<LoginCookiesBody>) -> Result<Json<Value>, Response> {
+    authed(&s, &h).map_err(IntoResponse::into_response)?;
+    let hand = crate::login::handoff().ok_or_else(|| ApiError(crate::login::handoff_gone()).into_response())?;
+    hand.cookies(b.token, b.cookies).await.map(Json).map_err(|e| ApiError(e).into_response())
 }
 
 /// 启动控制接口，返回写入 control.json 的信息。
@@ -277,6 +414,7 @@ pub async fn serve(core: Core, on_focus: OnFocus) -> Result<ControlInfo> {
         .route("/v1/jobs/{id}/action", post(job_action))
         .route("/v1/sniffed", post(sniffed))
         .route("/v1/share", post(share))
+        .route("/v1/subs", post(subs))
         .route("/v1/tasks/{id}", get(task))
         .route("/v1/tasks/{id}/cancel", post(task_cancel))
         .route("/v1/tasks/{id}/copy", post(task_copy))
@@ -284,6 +422,12 @@ pub async fn serve(core: Core, on_focus: OnFocus) -> Result<ControlInfo> {
         .route("/v1/probe", post(probe))
         .route("/v1/hello", post(hello))
         .route("/v1/focus", post(focus))
+        .route("/v1/web/import", post(web_import))
+        .route("/v1/web/open", post(web_open))
+        .route("/v1/web/sites", get(web_sites))
+        .route("/v1/site/project", post(site_project))
+        .route("/v1/login/begin", post(login_begin))
+        .route("/v1/login/cookies", post(login_cookies))
         .with_state(st);
     tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
@@ -377,11 +521,27 @@ impl Client {
     pub async fn share(&self, v: Value) -> Result<Value> {
         self.post("/v1/share", &v).await
     }
+
+    pub async fn subs(&self, v: Value) -> Result<Value> {
+        self.post("/v1/subs", &v).await
+    }
     pub async fn jobs(&self) -> Result<Value> {
         self.get("/v1/jobs").await
     }
     pub async fn task(&self, id: u64) -> Result<Value> {
         self.get(&format!("/v1/tasks/{id}")).await
+    }
+    pub async fn web_import(&self, v: &Value) -> Result<Value> {
+        self.post("/v1/web/import", v).await
+    }
+    pub async fn web_sites(&self) -> Result<Value> {
+        self.get("/v1/web/sites").await
+    }
+    pub async fn site_project(&self, v: &Value) -> Result<Value> {
+        self.post("/v1/site/project", v).await
+    }
+    pub async fn web_open(&self, id: i64) -> Result<Value> {
+        self.post("/v1/web/open", &json!({"id": id})).await
     }
     pub async fn focus(&self, target: &FocusTarget) -> Result<Value> {
         self.post("/v1/focus", &serde_json::to_value(target)?).await
@@ -401,9 +561,16 @@ impl Client {
     pub async fn probe(&self, url: &str, headers: &std::collections::BTreeMap<String, String>, cookies: &[crate::login::Cookie], user_agent: Option<&str>) -> Result<Value> {
         self.post("/v1/probe", &json!({"url": url, "headers": headers, "cookies": cookies, "user_agent": user_agent})).await
     }
-    /// `browser` 是插件自己报的，`detected` 是宿主认出来的（认不出是 None）
-    pub async fn hello(&self, version: Option<&str>, browser: Option<&str>, detected: Option<&str>) -> Result<Value> {
-        self.post("/v1/hello", &json!({"version": version, "browser": browser, "detected": detected})).await
+    /// `browser` 是插件自己报的，`detected` 是宿主认出来的（认不出是 None），`caps` 是插件报的它会做的事
+    pub async fn hello(&self, version: Option<&str>, browser: Option<&str>, detected: Option<&str>, caps: &Value) -> Result<Value> {
+        self.post("/v1/hello", &json!({"version": version, "browser": browser, "detected": detected, "caps": caps})).await
+    }
+    pub async fn login_begin(&self, token: &str) -> Result<Value> {
+        self.post("/v1/login/begin", &json!({"token": token})).await
+    }
+    /// `cookies` 是插件交来的原样（chrome.cookies 的写法），桌面端自己解析、挑域名
+    pub async fn login_cookies(&self, token: &str, cookies: &Value) -> Result<Value> {
+        self.post("/v1/login/cookies", &json!({"token": token, "cookies": cookies})).await
     }
 }
 
@@ -442,11 +609,13 @@ mod tests {
         c.focus(&FocusTarget { page: Some("downloads".into()), job: Some(12), ..Default::default() }).await.unwrap();
         assert_eq!(seen.lock().unwrap()[1].href().as_deref(), Some("/downloads?t=12"));
         // 浏览器：宿主认出来的为准，认不出（空的、没给）时用插件自己报的
-        c.hello(Some("0.2.0"), Some("chrome"), Some("arc")).await.unwrap();
+        c.hello(Some("0.2.0"), Some("chrome"), Some("arc"), &Value::Null).await.unwrap();
         assert!(core.extension_status().connected);
         assert_eq!(core.extension_status().browser.as_deref(), Some("arc"));
-        c.hello(Some("0.2.0"), Some("chrome"), None).await.unwrap();
+        assert!(!core.extension_status().can_login());
+        c.hello(Some("0.2.0"), Some("chrome"), None, &json!(["login"])).await.unwrap();
         assert_eq!(core.extension_status().browser.as_deref(), Some("chrome"));
+        assert!(core.extension_status().can_login());
         c.post("/v1/hello", &json!({"version": "0.2.0", "browser": "edge", "detected": ""})).await.unwrap();
         assert_eq!(core.extension_status().browser.as_deref(), Some("edge"));
         let r = c.check(&crate::native_host::CheckReq { urls: vec!["https://nope.test/a.mp4".into()], page_url: None }).await.unwrap();
@@ -454,6 +623,11 @@ mod tests {
         assert_eq!(c.task_cancel(42).await.unwrap()["ok"], false);
         assert!(c.task_copy(42).await.is_err());
         assert!(c.job_action(42, JobAction::Cancel).await.is_err());
+        // 在浏览器里登录：没有桌面端登记（命令行、这个测试）时一律是「这次登录已经结束」，错误码转发过去还在
+        let e = c.login_begin("x").await.unwrap_err();
+        assert_eq!(crate::errors::code_in(&e), Some("LOGIN_GONE"));
+        let e = c.login_cookies("x", &json!([{"name": "a", "value": "b", "domain": ".example.com"}])).await.unwrap_err();
+        assert_eq!(crate::errors::code_in(&e), Some("LOGIN_GONE"));
     }
 
     #[test]
@@ -467,8 +641,9 @@ mod tests {
         assert_eq!((j["error"].as_str(), j["code"].as_str(), j["action"].as_str()), (Some("DOWNLOAD_FAILED"), Some("blocked"), Some("retry")));
         assert!(j["next"].as_str().is_some_and(|n| n.contains("proxy")));
         // 没有大写代码：还原成 Failure 本身
-        let e = api_error(&json!({"error": "微信视频号暂不支持", "fail": crate::errors::wechat_channels("https://weixin.qq.com/sph/x").to_json()}));
-        assert_eq!(e.to_string(), "微信视频号暂不支持");
+        let wx = crate::errors::wechat_channels("https://channels.weixin.qq.com/web/pages/feed");
+        let e = api_error(&json!({"error": wx.message, "fail": wx.to_json()}));
+        assert_eq!(e.to_string(), wx.message);
         assert_eq!(failure_in(&e).map(|x| x.code), Some(ErrorCode::Unsupported));
         // 普通错误照旧
         let e = api_error(&json!({"error": "没有这个任务"}));

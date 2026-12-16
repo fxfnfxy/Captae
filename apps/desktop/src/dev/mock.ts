@@ -18,7 +18,8 @@
 //   &tour         官网「桌面」演示用（src/site/desk.tsx）：下载快 10 倍（312 MB 约 5 秒）、读取 1.4 秒；YouTube 链接读到以后让人挑清晰度；
 //                 官网用 postMessage({ captaeDemo: "clipboard", url }) 告诉它「刚复制了链接」，它照真后端那样弹出剪贴板提示
 //   &lang=en      界面换成这种语言（en、zh-TW、ja、ko、de、es、fr），演示数据也跟着换（mock-i18n.ts；不带就是中文，截图照旧）
-//   #/login-bar    登录窗口里的工具条（&bar=verify 人机验证、&bar=insecure 没加密的网页、&bar=other 没有登录规则的网站）
+//   #/login-bar    登录窗口里的工具条（&bar=verify 人机验证、&bar=insecure 没加密的网页、&bar=other 没有登录规则的网站、
+//                  &bar=browser 在浏览器里登录中、&bar=browser-other 没有登录规则的网站在浏览器里登录中、&bar=noext 浏览器里的插件没连上）
 // 带 &still 时先清掉界面偏好（localStorage 里 captae3: 开头的），每张截图都从同一个状态开始。
 //
 // 素材库、AI 助手、浏览器插件三页的演示命令分别在 mock-library.ts、mock-agent.ts、mock-extension.ts；设置 › 手机在 mock-remote.ts（&phone=off|none|void|err）。
@@ -26,7 +27,10 @@ import type { CallRecord, CaptaeEvent, Entry, Job, Preset, SegState, Settings, S
 import { AGENT_TOOLS, agentHandlers, DEMO_PRESETS, demoCalls } from "./mock-agent";
 import { extensionHandlers } from "./mock-extension";
 import { libraryHandlers } from "./mock-library";
+import { categoryHandlers } from "./mock-categories";
+import { subsHandlers } from "./mock-subs";
 import { remoteHandlers } from "./mock-remote";
+import { updateHandlers } from "./mock-update";
 import bbb from "./img/bbb-frank.jpg";
 import edEmo from "./img/ed-emo-proog.jpg";
 import edPlat from "./img/ed-platform.jpg";
@@ -34,9 +38,10 @@ import sintel1 from "./img/sintel-1.jpg";
 import sintel3 from "./img/sintel-3.jpg";
 import tos1 from "./img/tos-01.jpg";
 import tos5 from "./img/tos-05.jpg";
+import webSintel from "./img/web-sintel.jpg";
 import { localizer } from "./mock-i18n";
 
-export const IMG = { bbb, edEmo, edPlat, sintel1, sintel3, tos1, tos5 };
+export const IMG = { bbb, edEmo, edPlat, sintel1, sintel3, tos1, tos5, webSintel };
 
 export type MockState = {
   settings: Settings;
@@ -87,9 +92,13 @@ const SETTINGS: Settings = {
   toolsOff: [],
   pickSeconds: 6,
   whisperModel: "small",
-  llmBaseUrl: "",
-  llmModel: "",
-  llmApiKey: "",
+  // &llm：AI 模型已经填好（DeepSeek）
+  llmBaseUrl: q.has("llm") ? "https://api.deepseek.com" : "",
+  llmModel: q.has("llm") ? "deepseek-flash" : "",
+  llmKeyHint: q.has("llm") ? "…3f9a" : "",
+  llmVision: q.has("llm") ? "yes" : "",
+  aiAutoCategorize: true,
+  aiSendCovers: true,
   ytdlpPath: "",
   ffmpegPath: "",
   aria2Path: "",
@@ -99,6 +108,8 @@ const SETTINGS: Settings = {
   browser: "chrome",
   jsRuntimePath: "",
   autoUpdate: true,
+  // &upd=available：自动更新 Captae 关着（mock-update.ts）
+  appAutoUpdate: q.get("upd") !== "available",
   proxyMode: "system",
   proxyUrl: "",
   cookiesFromBrowser: "",
@@ -117,17 +128,25 @@ const demoSites = (): DemoSite[] => [
   { site: "instagram", name: "Instagram", state: "out", gain: "大部分帖子要登录才能下", note: "大部分帖子要登录才能下" },
   { site: "douyin", name: "抖音", state: "verified", gain: "提示要新的 cookies 时，在网页里打开一次就行", at: new Date(2026, 10, 22, 21, 10).getTime(), note: "验证过" },
   { site: "tiktok", name: "TikTok", state: "out", gain: "年龄限制、私密视频要登录", note: "年龄限制、私密视频要登录" },
+  // 视频号借元宝的登录解析分享链接（core channels.rs）
+  { site: "yuanbao", name: "腾讯元宝", state: "out", gain: "用来下微信视频号。元宝账号有被封的先例，建议用不常用的号", note: "用来下微信视频号。元宝账号有被封的先例，建议用不常用的号" },
 ];
 function demoBar() {
   switch (q.get("bar")) {
     case "verify":
-      return { kind: "verify", site: "douyin", name: "抖音", host: "douyin.com", secure: true, waiting: 1, auto: false };
+      return { kind: "verify", site: "douyin", name: "抖音", host: "douyin.com", secure: true, waiting: 1, auto: false, browser: null };
     case "insecure":
-      return { kind: "login", site: "host:video.example.com", name: "video.example.com", host: "video.example.com", secure: false, waiting: 2, auto: false };
+      return { kind: "login", site: "host:video.example.com", name: "video.example.com", host: "video.example.com", secure: false, waiting: 2, auto: false, browser: { state: "ready" } };
     case "other":
-      return { kind: "login", site: "host:example.com", name: "example.com", host: "example.com", secure: true, waiting: 0, auto: false };
+      return { kind: "login", site: "host:example.com", name: "example.com", host: "example.com", secure: true, waiting: 0, auto: false, browser: { state: "ready" } };
+    case "browser":
+      return { kind: "login", site: "youtube", name: "YouTube", host: "accounts.google.com", secure: true, waiting: 1, auto: true, browser: { state: "waiting", name: "Chrome" } };
+    case "browser-other":
+      return { kind: "login", site: "host:example.com", name: "example.com", host: "example.com", secure: true, waiting: 0, auto: false, browser: { state: "waiting", name: "Arc" } };
+    case "noext":
+      return { kind: "login", site: "youtube", name: "YouTube", host: "accounts.google.com", secure: true, waiting: 1, auto: true, browser: { state: "noext" } };
     default:
-      return { kind: "login", site: "youtube", name: "YouTube", host: "accounts.google.com", secure: true, waiting: 1, auto: true };
+      return { kind: "login", site: "youtube", name: "YouTube", host: "accounts.google.com", secure: true, waiting: 1, auto: true, browser: { state: "ready" } };
   }
 }
 
@@ -387,6 +406,79 @@ function demoJobs(): Job[] {
       path: "/Users/demo/Movies/Captae/Tears of Steel 4K.mp4",
       assetId: 126,
     }),
+    // 图集：小红书图文、抖音图集（?gallery 时才有）
+    ...(q.has("gallery")
+      ? [
+          job({
+            id: 67,
+            title: "Blender 开放电影的 9 张剧照，第 3 张是实况",
+            url: "https://www.xiaohongshu.com/explore/6745a2b1000000001d03c1e2?xsec_token=AB",
+            plat: "xiaohongshu",
+            fmt: "图集 · 9 张",
+            thumb: IMG.tos5,
+            size: 0,
+            got: 7.4,
+            speed: 2.1,
+            state: "run",
+            phase: "dl",
+            pri: 0,
+            gallery: { n: 9, done: 3, live: 1 },
+          }),
+          job({
+            id: 68,
+            title: "开放电影海报合集",
+            url: "https://www.douyin.com/note/7442153377129139491",
+            plat: "douyin",
+            fmt: "图集 · 12 张",
+            thumb: IMG.sintel1,
+            size: 31,
+            got: 31,
+            state: "done",
+            phase: "done",
+            doneAt: t - 3 * MIN,
+            path: "/Users/demo/Pictures/Captae/开放电影海报合集",
+            assetId: 119,
+            gallery: { n: 12, done: 10, failed: 2 },
+          }),
+        ]
+      : []),
+    // 视频号分享链接，没登录元宝（?ch 时才有）
+    ...(q.has("ch")
+      ? [
+          job({
+            id: 69,
+            title: "weixin.qq.com/sph/AdaU8QsrjC",
+            url: "https://weixin.qq.com/sph/AdaU8QsrjC",
+            state: "failed",
+            phase: "probe",
+            pri: -2,
+            err: "下载微信视频号要先在 Captae 里登录腾讯元宝",
+            fail: { code: "need_login", message: "下载微信视频号要先在 Captae 里登录腾讯元宝", site: "腾讯元宝", action: "login" },
+          }),
+        ]
+      : []),
+    // 粘了一个频道的链接，停在选条目（?chan 时才有）：能顺便订阅
+    ...(q.has("chan")
+      ? [
+          job({
+            id: 66,
+            title: "Blender Studio · 频道里最新的视频",
+            url: "https://www.youtube.com/@BlenderStudio/videos",
+            plat: "youtube",
+            thumb: IMG.bbb,
+            state: "pause",
+            phase: "probe",
+            pri: -1,
+            choose: true,
+            listKind: "channel",
+            entries: [
+              { id: "c1", n: 1, item: 1, title: "Sprite Fright · 幕后：怎么做毛茸茸的蘑菇", dur: 860, thumb: IMG.tos1, url: "https://www.youtube.com/watch?v=sf1" },
+              { id: "c2", n: 2, item: 2, title: "Charge · 开放电影正片", dur: 252, thumb: IMG.tos5, url: "https://www.youtube.com/watch?v=charge1" },
+              { id: "c3", n: 3, item: 3, title: "Big Buck Bunny 4K 重制花絮", dur: 634, thumb: IMG.bbb, url: "https://www.youtube.com/watch?v=aqz-KE-bpKQ" },
+            ],
+          }),
+        ]
+      : []),
     job({
       id: 14,
       title: "Elephants Dream · 原声",
@@ -584,7 +676,7 @@ export function createMock() {
     presets: EMPTY ? [] : DEMO_PRESETS.map((p) => ({ ...p, steps: [...p.steps] })),
     calls: demoCalls(),
     tasks: new Map(),
-    libraryCount: EMPTY ? 0 : 128,
+    libraryCount: EMPTY ? 0 : 130,
     nextId: 100,
   };
   const subs = new Set<(ev: CaptaeEvent) => void>();
@@ -751,6 +843,24 @@ export function createMock() {
       mcpCommand: "/Applications/Captae.app/Contents/MacOS/captae",
     }),
     set_settings: ({ patch }) => {
+      // 密钥和真的后端一样不回给界面，只留提示「…3f9a」；地址换成另一家（协议、主机、端口）时原来的密钥不跟过去（core queue.rs 的 patch_settings）
+      const origin = (u: string) => {
+        try {
+          const x = new URL(u.trim());
+          return `${x.protocol}//${x.host}`;
+        } catch {
+          return u.trim().replace(/\/+$/, "");
+        }
+      };
+      if ("llmBaseUrl" in patch && !("llmApiKey" in patch) && state.settings.llmBaseUrl.trim() && origin(String(patch.llmBaseUrl ?? "")) !== origin(state.settings.llmBaseUrl)) {
+        patch = { ...patch, llmApiKey: "" };
+      }
+      if ("llmApiKey" in patch) {
+        const k = String(patch.llmApiKey ?? "").trim();
+        patch = { ...patch, llmKeyHint: k ? `…${k.slice(-4)}` : "" };
+        delete patch.llmApiKey;
+      }
+      if (("llmBaseUrl" in patch || "llmModel" in patch) && !("llmVision" in patch)) patch = { ...patch, llmVision: "" };
       state.settings = { ...state.settings, ...patch };
       emit({ type: "settings", settings: { ...state.settings } });
       if ("concurrency" in patch) schedule();
@@ -767,6 +877,10 @@ export function createMock() {
         : req.quality
           ? `${req.format || "MP4"} · ${req.quality}`
           : `${req.format === "保持原格式" ? "原格式" : req.format || "MP4"} · 最清晰`;
+      // 只下一段：和真后端一样写在 fmt 后面（「MP4 · 最清晰 · 只下 1:23–4:56」）
+      const sec = req.section ?? undefined;
+      const clk = (x: number) => (x < 0.5 ? "0:00" : `${Math.floor(x / 60)}:${String(Math.floor(x % 60)).padStart(2, "0")}`);
+      const fmtSec = sec ? `${fmt} · 只下 ${clk(sec.start)}–${sec.end != null ? clk(sec.end) : "结尾"}` : fmt;
       const j = job({
         id,
         title: bare(req.url),
@@ -774,7 +888,8 @@ export function createMock() {
         phase: "probe",
         state: manual || running < state.settings.concurrency ? "run" : "queue",
         boost: manual,
-        fmt,
+        fmt: fmtSec,
+        section: sec,
         audio: !!req.audio_only,
         pri: manual ? Math.min(0, ...pris) - 1 : Math.max(0, ...pris) + 1,
       });
@@ -917,6 +1032,8 @@ export function createMock() {
     login_bar_state: () => ({ ...demoBar(), lang: q.get("lang") || "zh-CN" }),
     login_done: () => undefined,
     login_cancel: () => undefined,
+    login_browser: () => undefined,
+    login_show_extension: () => undefined,
     // 下载引擎和网络（结构照 updater.rs 的 status / Report、net.rs 的 status）
     engine_status: () => ({
       version: "2026.10.26",
@@ -979,7 +1096,11 @@ export function createMock() {
       emit({ type: "settings", settings: { ...state.settings } });
       return state.settings.saveDir;
     },
-    read_clipboard: () => "https://www.youtube.com/watch?v=aqz-KE-bpKQ",
+    // 演示：?share 时剪贴板里是抖音「分享」复制出来的一段文字（输入框只取里面的链接）
+    read_clipboard: () =>
+      q.has("share") ? "3.85 复制打开抖音，看看【Blender 基金会的作品】大兔子和三只松鼠 # 开放电影 https://v.douyin.com/iRNBho6u/ 07/18 a@B.gO kcN:/ " : "https://www.youtube.com/watch?v=aqz-KE-bpKQ",
+    // 素材库里有没有这个链接（演示：Big Buck Bunny 那条下过了）
+    library_find_url: ({ url }) => (String(url).includes("aqz-KE-bpKQ") ? { id: 128, title: "Big Buck Bunny · 60fps 4K" } : null),
     // 页面开始听事件以后问一次（真后端：复制后 1 分钟内把 Captae 拿到前面才问）。演示带 ?clip 时当作刚复制过，问一次
     clip_check: () => {
       if (!q.has("clip") || clipAsked) return;
@@ -991,16 +1112,40 @@ export function createMock() {
     },
     copy_text: () => undefined,
     reveal: () => undefined,
+    // 拖进窗口、复制文件（shell/DropZone.tsx、library/act.ts）：演示里不真的读文件、写剪贴板
+    library_import: ({ paths }) => ({ added: [], existed: [], skipped: (paths as string[]).length }),
+    copy_files: ({ ids }) => (ids as number[]).length,
+    drag_link: () => null,
     open_url: () => undefined,
     open_path: () => undefined,
+    site_open: () => "http://127.0.0.1:50000/__captae/enter?t=0&to=%2F",
+    // 演示数据里那条整站（130）有 AI 写的工程
+    site_project_dir: ({ id }) => (Number(id) === 130 ? "/Users/demo/Documents/Captae/Durian Open Movie 2026-11-25/project" : null),
+    // 第一页的定格版；&nosnap 时当作没存成（详情里不出「打开定格版」）
+    site_snapshot: ({ id }) => (Number(id) === 130 && !q.has("nosnap") ? "/Users/demo/Documents/Captae/Durian Open Movie 2026-11-25/snapshots/p01.html" : null),
+    site_open_project: () => "http://127.0.0.1:50000/__captae/enter?t=0&to=%2F__captae%2Fproject%2F",
     js_log: () => undefined,
     window_ctl: () => undefined,
   };
 
-  const tables = [core, libraryHandlers, agentHandlers, extensionHandlers, remoteHandlers];
+  const tables = [core, libraryHandlers, categoryHandlers, agentHandlers, extensionHandlers, remoteHandlers, updateHandlers, subsHandlers];
 
   // 等界面画出来、下载页订阅了事件再发（截图时也要等一下）
   if (q.has("wait")) setTimeout(() => void core.login_open({ jobId: 27, kind: "login" }, ctx), STILL ? 400 : 1200);
+  // &subs：浏览器插件菜单「字幕」交来的字幕任务（core 的 subs 任务），正在下 / 好了 / 没下成各一条（下载页那一行截图用）
+  if (q.has("subs"))
+    setTimeout(() => {
+      const src = "https://www.youtube.com/watch?v=aqz-KE-bpKQ";
+      const list: TaskStatus[] = [
+        { id: 950, kind: "subs", title: "Big Buck Bunny 60fps 4K - Official Blender Foundation Short Film", pct: 5, st: "run", src },
+        { id: 951, kind: "subs", title: "Big Buck Bunny 60fps 4K - Official Blender Foundation Short Film", pct: 100, st: "ok", src, result: { path: "/Users/demo/Movies/Captae/Big Buck Bunny.en.srt", file: "Big Buck Bunny.en.srt", lang: "en", cues: 112, assetId: 3 } },
+        { id: 952, kind: "subs", title: "Sintel - Open Movie by Blender Foundation", pct: 5, st: "err", src: "https://www.youtube.com/watch?v=eRsGyueVLvQ", err: "网站一时不让下字幕（请求太多），过一会儿再试" },
+      ];
+      for (const t of list) {
+        state.tasks.set(t.id, t);
+        emit({ type: "task", task: t });
+      }
+    }, STILL ? 300 : 900);
   if (q.has("notice"))
     setTimeout(
       () =>

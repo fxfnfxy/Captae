@@ -4,7 +4,7 @@
 use super::{Ctx, MediaInfo, Output, SpeedMeter};
 use crate::tools::Tool;
 use crate::tr;
-use crate::util::{mb, safe_name};
+use crate::util::mb;
 use anyhow::Result;
 use once_cell::sync::Lazy;
 use regex::Regex;
@@ -46,7 +46,8 @@ pub fn filename_from(url: &str, disposition: Option<&str>, content_type: Option<
         if let Some(c) = CD.captures(d) {
             let raw = c.get(1).unwrap().as_str();
             let dec = url::form_urlencoded::parse(format!("x={raw}").as_bytes()).next().map(|(_, v)| v.to_string()).unwrap_or(raw.to_string());
-            return safe_name(&dec);
+            // 网站给的文件名带扩展名：太长时截前面那段、留住扩展名
+            return crate::util::safe_file_name(&dec);
         }
     }
     let from_path = url::Url::parse(url)
@@ -55,7 +56,7 @@ pub fn filename_from(url: &str, disposition: Option<&str>, content_type: Option<
         .map(|s| url::form_urlencoded::parse(format!("x={s}").as_bytes()).next().map(|(_, v)| v.to_string()).unwrap_or(s))
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "download".into());
-    let mut name = safe_name(&from_path);
+    let mut name = crate::util::safe_file_name(&from_path);
     if !name.contains('.') {
         if let Some(ext) = content_type.and_then(ext_for_type) {
             name.push('.');
@@ -188,12 +189,16 @@ pub fn probe_info(h: &Head) -> MediaInfo {
     }
 }
 
-pub async fn download(ctx: &Ctx, url: &str, out_dir: &Path, name: &str) -> Result<Output> {
+/// `own`：保存位置里的这个文件是不是这个任务自己上次下到一半的（暂停、重开 Captae 以后接着下）。
+pub async fn download(ctx: &Ctx, url: &str, out_dir: &Path, name: &str, own: bool) -> Result<Output> {
     let req = ctx.h.snapshot().req;
     let threads = req.threads.unwrap_or(ctx.settings.threads);
     let target: PathBuf = out_dir.join(name);
-    // 已经下完的同名文件：aria2 不覆盖，这里换个名字
-    let target = if target.exists() && !out_dir.join(format!("{name}.aria2")).exists() { crate::util::unique_path(target) } else { target };
+    // 已经有同名的文件：只有这个任务自己上次下到一半的（旁边还有 .aria2 标记）才接着写，别的一律换个名字——
+    // 下完的不覆盖；别的任务正在写的不去碰（原来只看有没有 .aria2，同名的第二个任务会接着写第一个的半截文件，
+    // 两个 aria2c 写同一个文件，先完的那个入库以后另一个还在改它。0.5.0 发版前 Devin Linux N2 碰上，0.2.0 起就这样）
+    let resume = own && target.exists() && out_dir.join(format!("{name}.aria2")).exists();
+    let target = if target.exists() && !resume { crate::util::unique_path(target) } else { target };
     let final_name = target.file_name().unwrap().to_string_lossy().to_string();
     // 任务上记的是实际写的文件（换过名字时不是同名的旧文件），取消、失败时删的才是这个任务自己的。
     // 马上存进 queue.json：下载中退出、重新打开以后，继续时接着下、取消时知道删哪个
@@ -465,5 +470,10 @@ mod tests {
         assert_eq!(filename_from("https://a.com/get", Some("attachment; filename=\"clip.mov\""), None), "clip.mov");
         assert_eq!(filename_from("https://a.com/v/abc", None, Some("video/mp4")), "abc.mp4");
         assert_eq!(filename_from("https://a.com/%E8%A7%86%E9%A2%91.mp4", None, None), "视频.mp4");
+        // 服务器给的名字带路径：斜杠换成 _、开头的点去掉，只会写在保存位置里（PR #1 审查意见）
+        assert_eq!(filename_from("https://a.com/get", Some("attachment; filename=\"../../etc/x.mp4\""), None), "_.._etc_x.mp4");
+        assert_eq!(filename_from("https://a.com/get", Some("attachment; filename*=UTF-8''..%2F..%5Cx.mp4"), None), "_.._x.mp4");
+        assert_eq!(filename_from("https://a.com/x/..%2F..%2Fy.mp4", None, None), "_.._y.mp4");
+        assert_eq!(filename_from("https://a.com/get", Some("attachment; filename=\"..\""), None), "captae");
     }
 }

@@ -743,18 +743,93 @@ fn proc_info(pid: u32) -> Option<(PathBuf, u32)> {
 
 // ------------------------------------------------------------------ 帧
 
-pub fn read_msg(r: &mut impl Read) -> Result<Option<Value>> {
+/// 宿主一条消息最多收多大（插件按这个分块，见 web.rs）
+pub const MAX_MSG: usize = 8 * 1024 * 1024;
+/// 超过上限的一帧，不超过这个（Chrome 发给宿主的一条消息最多 64 MiB）时整帧读进来找消息编号回错误；再大的只读掉
+const MAX_SCAN: usize = 64 * 1024 * 1024;
+
+/// 从插件读到的一帧
+#[derive(Debug)]
+pub enum Frame {
+    Msg(Value),
+    /// 一帧完整读出来了，但用不了（JSON 解析不了、超过大小上限）：回一条错误，接着读下一条。
+    /// id 是从原文里认出来的消息编号（认不出来是 Null，插件那边那条等到超时）
+    Bad { id: Value, code: &'static str, error: String },
+}
+
+/// 读一帧。读到结尾（插件断开）是 Ok(None)；帧没读完管道就断了是 Err。
+/// 一帧完整读出来、只是内容用不了时不报错，回 `Frame::Bad`，读循环接着读下一条（原来整个宿主进程跟着退出，
+/// 插件那边所有正在进行的事一起断掉：复刻整站的清单里截在 emoji 中间的字符串就会这样）
+pub fn read_frame(r: &mut impl Read) -> Result<Option<Frame>> {
     let mut len = [0u8; 4];
     if r.read_exact(&mut len).is_err() {
         return Ok(None);
     }
     let n = u32::from_ne_bytes(len) as usize;
-    if n > 8 * 1024 * 1024 {
-        bail!("message too large");
+    if n > MAX_MSG {
+        let id = if n <= MAX_SCAN {
+            let mut buf = vec![0u8; n];
+            r.read_exact(&mut buf)?;
+            guess_id(&buf)
+        } else {
+            let got = std::io::copy(&mut r.by_ref().take(n as u64), &mut std::io::sink())?;
+            if (got as usize) < n {
+                bail!("frame truncated");
+            }
+            Value::Null
+        };
+        return Ok(Some(Frame::Bad { id, code: "MESSAGE_TOO_LARGE", error: format!("message too large ({n} bytes)") }));
     }
     let mut buf = vec![0u8; n];
     r.read_exact(&mut buf)?;
-    Ok(Some(serde_json::from_slice(&buf)?))
+    match serde_json::from_slice(&buf) {
+        Ok(v) => Ok(Some(Frame::Msg(v))),
+        Err(e) => {
+            // 孤立的代理项转义（\ud83d 后面没有低位）：换成 U+FFFD 再读一次
+            if let Ok(s) = std::str::from_utf8(&buf) {
+                if let Ok(v) = serde_json::from_str(&crate::util::fix_lone_surrogates(s)) {
+                    return Ok(Some(Frame::Msg(v)));
+                }
+            }
+            Ok(Some(Frame::Bad { id: guess_id(&buf), code: "BAD_MESSAGE", error: format!("bad message: {e}") }))
+        }
+    }
+}
+
+/// 读不了的消息里认消息编号：`"id": 数字` 只出现一种值时才算（嵌在别的字段里的 id 也长这样，认错了会把别的消息的回话顶掉）
+fn guess_id(buf: &[u8]) -> Value {
+    static RE: once_cell::sync::Lazy<regex::bytes::Regex> = once_cell::sync::Lazy::new(|| regex::bytes::Regex::new(r#""id"\s*:\s*(\d{1,15})\b"#).unwrap());
+    let ids: std::collections::BTreeSet<u64> = RE.captures_iter(buf).filter_map(|c| std::str::from_utf8(&c[1]).ok()?.parse().ok()).collect();
+    match (ids.len(), ids.first()) {
+        (1, Some(&id)) => json!(id),
+        _ => Value::Null,
+    }
+}
+
+/// 一直读到结尾或者读帧本身出错；每一帧交给 f，f 返回 false 时停
+pub fn read_frames(r: &mut impl Read, mut f: impl FnMut(Frame) -> bool) {
+    loop {
+        match read_frame(r) {
+            Ok(Some(fr)) => {
+                if !f(fr) {
+                    return;
+                }
+            }
+            Ok(None) => return,
+            Err(e) => {
+                tracing::warn!("读插件的消息出错，宿主退出：{e}");
+                return;
+            }
+        }
+    }
+}
+
+pub fn read_msg(r: &mut impl Read) -> Result<Option<Value>> {
+    match read_frame(r)? {
+        Some(Frame::Msg(v)) => Ok(Some(v)),
+        Some(Frame::Bad { error, .. }) => bail!(error),
+        None => Ok(None),
+    }
 }
 
 pub fn write_msg(w: &mut impl Write, v: &Value) -> Result<()> {
@@ -909,15 +984,19 @@ fn launch_app(app: &Path, log: &Path) -> bool {
 /// `captae native-host`：从 stdin 读插件的消息，回复写 stdout。
 pub async fn run(paths: Paths, sidecar_dir: Option<PathBuf>) -> Result<()> {
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
+    let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
+    let bad_tx = out_tx.clone();
     std::thread::spawn(move || {
         let mut stdin = std::io::stdin().lock();
-        while let Ok(Some(v)) = read_msg(&mut stdin) {
-            if tx.send(v).is_err() {
-                break;
+        read_frames(&mut stdin, |f| match f {
+            Frame::Msg(v) => tx.send(v).is_ok(),
+            // 读不了的一条：回一条错误，接着读下一条
+            Frame::Bad { id, code, error } => {
+                tracing::warn!("插件发来的一条消息读不了（{code}，编号 {id}）：{error}");
+                bad_tx.send(json!({"id": id, "ok": false, "error": error, "code": code})).is_ok()
             }
-        }
+        });
     });
-    let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
     let writer = tokio::task::spawn_blocking(move || -> Result<()> {
         let mut out = std::io::stdout().lock();
         while let Some(v) = out_rx.blocking_recv() {
@@ -925,10 +1004,13 @@ pub async fn run(paths: Paths, sidecar_dir: Option<PathBuf>) -> Result<()> {
         }
         Ok(())
     });
+    // 存网页、复刻整站没交完的暂存文件（插件中途被关了）：放了一天以上的删掉
+    crate::web::clean_incoming(&paths);
     // 是哪家浏览器启动了宿主：启动时认一次（一个宿主进程只对应一个浏览器）
-    let host = std::sync::Arc::new(Host { paths, sidecar_dir, browser: detect_browser() });
+    let host = std::sync::Arc::new(Host { paths, sidecar_dir, browser: detect_browser(), stale: Default::default(), busy: Default::default() });
     while let Some(msg) = rx.recv().await {
         let (host, out_tx) = (host.clone(), out_tx.clone());
+        host.busy.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         tokio::spawn(async move {
             let id = msg.get("id").cloned().unwrap_or(Value::Null);
             let ty = msg.get("type").and_then(Value::as_str).unwrap_or("");
@@ -946,6 +1028,14 @@ pub async fn run(paths: Paths, sidecar_dir: Option<PathBuf>) -> Result<()> {
                 tracing::debug!("插件消息 {ty}（{id}）{ms}ms {}", if ok { "成功" } else { reply["error"].as_str().unwrap_or("失败") });
             }
             let _ = out_tx.send(reply);
+            // Captae 更新过了（hello 里发现的）：手头的消息都回完了就退出，留一点时间把回复写出去
+            if host.busy.fetch_sub(1, std::sync::atomic::Ordering::SeqCst) == 1 && host.stale.load(std::sync::atomic::Ordering::SeqCst) {
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                if host.busy.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                    tracing::info!("宿主退出，等插件用新版本重新连接");
+                    std::process::exit(0);
+                }
+            }
         });
     }
     drop(out_tx);
@@ -982,6 +1072,10 @@ struct Host {
     sidecar_dir: Option<PathBuf>,
     /// 看父进程认出来的浏览器（`browsers()` 的 id），认不出是 None
     browser: Option<&'static str>,
+    /// Captae 已经更新到比这个宿主新的版本：手头的消息回完就退出
+    stale: std::sync::atomic::AtomicBool,
+    /// 正在处理的消息数
+    busy: std::sync::atomic::AtomicUsize,
 }
 
 fn not_running() -> anyhow::Error {
@@ -1002,13 +1096,22 @@ impl Host {
             // 浏览器：宿主认出来的（detected）为准，插件自己报的（browser）留作后备，桌面端选
             "hello" => {
                 let c = self.app().await;
+                let mut app_version: Option<String> = None;
                 if let (Some(c), false) = (&c, m["test"].as_bool().unwrap_or(false)) {
-                    let _ = c.hello(m["version"].as_str(), m["browser"].as_str(), self.browser).await;
+                    if let Ok(v) = c.hello(m["version"].as_str(), m["browser"].as_str(), self.browser, &m["caps"]).await {
+                        app_version = v["version"].as_str().map(String::from);
+                    }
+                }
+                // Captae 更新过了、这个宿主还是浏览器先前用旧的程序起的：回完手头的消息就退出，插件下次连接时浏览器起的是新版本（run 里看 stale）
+                if app_version.as_deref().is_some_and(|v| crate::updater::newer(v, env!("CARGO_PKG_VERSION"))) {
+                    tracing::info!("Captae 已经是 {}，这个宿主还是 {}：回完手头的消息就退出", app_version.as_deref().unwrap_or(""), env!("CARGO_PKG_VERSION"));
+                    self.stale.store(true, std::sync::atomic::Ordering::SeqCst);
                 }
                 let s = Settings::load(&paths.settings());
                 // 界面语言：langSet 是设置里写的（空 = 跟随系统），lang 是实际用的。插件在 Captae 里选了语言时跟着它，跟随系统时用浏览器的界面语言
                 let lang = crate::i18n::apply(&s.language);
-                Ok(json!({"app": c.is_some(), "version": env!("CARGO_PKG_VERSION"), "clipboard": s.clipboard, "lang": lang.code(), "langSet": s.language}))
+                // appVersion：正在运行的 Captae 的版本（没开时为空）。插件比它旧时从文件夹重新加载自己（background.js 的 followApp）
+                Ok(json!({"app": c.is_some(), "version": env!("CARGO_PKG_VERSION"), "appVersion": app_version, "clipboard": s.clipboard, "lang": lang.code(), "langSet": s.language}))
             }
             "sniffed" => {
                 let item: crate::sniff::Sniffed = serde_json::from_value(m["item"].clone())?;
@@ -1035,6 +1138,11 @@ impl Host {
             "share" => {
                 let c = ensure_app(paths).await.ok_or_else(not_running)?;
                 c.share(m["opts"].clone()).await
+            }
+            // 菜单「字幕」那一节：按网址只下一条字幕（桌面端的后台任务，插件用 task 轮询）
+            "subs" => {
+                let c = ensure_app(paths).await.ok_or_else(not_running)?;
+                c.subs(m["opts"].clone()).await
             }
             // 打开窗口，可以带上要去的地方：{page} / {asset} / {job} / {paste}
             "open" => {
@@ -1100,6 +1208,59 @@ impl Host {
                 let c = self.app().await.ok_or_else(not_running)?;
                 c.task_copy(m["task"].as_u64().unwrap_or(0)).await
             }
+            // 存网页、复刻整站：插件一块一块地交文件，写进暂存文件夹（web.rs）。text 是文字，b64 是二进制。
+            // 插件等上一块写完才发下一块，同一个文件的几块不会乱序
+            "web-put" => {
+                let data = match m["text"].as_str() {
+                    Some(t) => t.as_bytes().to_vec(),
+                    None => {
+                        use base64::Engine;
+                        base64::engine::general_purpose::STANDARD.decode(m["b64"].as_str().unwrap_or_default()).context("bad base64")?
+                    }
+                };
+                crate::web::put(paths, m["session"].as_str().unwrap_or_default(), m["path"].as_str().unwrap_or_default(), &data, m["append"].as_bool().unwrap_or(false))?;
+                Ok(json!({}))
+            }
+            // 本机的 magpie 网关在哪（AI 复刻用）：不用桌面端开着
+            "magpie" => match crate::web::magpie_gateway() {
+                Some(url) => Ok(json!({"url": url})),
+                None => Err(crate::errors::coded("MAGPIE_MISSING", "magpie not found")),
+            },
+            "web-sites" => {
+                let c = self.app().await.ok_or_else(not_running)?;
+                c.web_sites().await
+            }
+            // AI 复刻写工程：{asset, fresh, clear, files, copies}（字段不叫 id，原因见插件 background.js 的 web-open）
+            "site-project" => {
+                let c = self.app().await.ok_or_else(not_running)?;
+                c.site_project(&json!({"id": m["asset"], "fresh": m["fresh"], "clear": m["clear"], "files": m["files"], "copies": m["copies"]})).await
+            }
+            // 插件那边取消了（复刻整站录到一半点了「取消」、存网页交给 Captae 没成改存下载文件夹）：暂存的马上删，后到的块不再写
+            "web-cancel" => {
+                crate::web::cancel(paths, m["session"].as_str().unwrap_or_default())?;
+                Ok(json!({}))
+            }
+            // 打开复刻的整站：桌面端起回放服务，回本机地址，插件在浏览器里开
+            "web-open" => {
+                let c = self.app().await.ok_or_else(not_running)?;
+                c.web_open(m["asset"].as_i64().unwrap_or(0)).await
+            }
+            // 交完了：桌面端放进素材库。回 {id}（挪完了）或 {pending: true}（还在挪，插件过一会儿再问），见 web.rs。
+            // launch：Captae 没开就打开它（复刻整站收尾时 Captae 关掉了，卡片上的「打开 Captae 并放进素材库」）；存网页不带，没开时插件改存下载文件夹
+            "web-import" => {
+                let c = if m["launch"].as_bool() == Some(true) { ensure_app(paths).await } else { self.app().await }.ok_or_else(not_running)?;
+                c.web_import(&json!({"session": m["session"], "kind": m["kind"], "meta": m["meta"]})).await
+            }
+            // 在浏览器里登录（login.rs 的 Handoff）：插件的过渡页拿着令牌来报到；等登录期间交来这个网站的 cookies。
+            // 只转给开着的 Captae（令牌是它这一次生成的，没开就是这次登录已经结束），不拉起 Captae
+            "login-begin" => {
+                let c = self.app().await.ok_or_else(crate::login::handoff_gone)?;
+                c.login_begin(m["token"].as_str().unwrap_or_default()).await
+            }
+            "login-cookies" => {
+                let c = self.app().await.ok_or_else(crate::login::handoff_gone)?;
+                c.login_cookies(m["token"].as_str().unwrap_or_default(), &m["cookies"]).await
+            }
             _ => bail!("unknown message type {ty}"),
         }
     }
@@ -1156,6 +1317,38 @@ mod tests {
         assert_eq!(read_msg(&mut r).unwrap().unwrap()["type"], "hello");
         assert_eq!(read_msg(&mut r).unwrap().unwrap()["ids"][0], 3);
         assert!(read_msg(&mut r).unwrap().is_none());
+    }
+
+    /// 一帧完整读出来、只是用不了（JSON 坏了、太大）：回错误、接着读；孤立的代理项转义修好照常处理；帧没读完管道就断了才停
+    #[test]
+    fn bad_frames_do_not_stop_the_loop() {
+        let raw = |b: &[u8]| -> Vec<u8> { [(b.len() as u32).to_ne_bytes().to_vec(), b.to_vec()].concat() };
+        let mut buf = vec![];
+        write_msg(&mut buf, &json!({"id": 1, "type": "hello"})).unwrap();
+        // 超过 8 MB：读掉整帧，认出编号回错误
+        let mut big = br#"{"id":2,"type":"web-put","text":""#.to_vec();
+        big.extend(std::iter::repeat_n(b'x', MAX_MSG));
+        big.extend(br#""}"#);
+        buf.extend(raw(&big));
+        // JSON 坏了
+        buf.extend(raw(br#"{"id":3,"type":"web-put","text":"abc"#));
+        // 截在 emoji 中间的字符串（JS 的 JSON.stringify 写出来的样子）：修好照常处理
+        buf.extend(raw(br#"{"id":4,"type":"web-import","meta":{"title":"\ud83d"}}"#));
+        // 认不出编号的（两种 id）：回错误，编号是 null
+        buf.extend(raw(br#"{"id":5,"meta":{"id":6},"#));
+        write_msg(&mut buf, &json!({"id": 7, "type": "jobs"})).unwrap();
+        // 最后一帧没读完管道就断了：停
+        buf.extend(100u32.to_ne_bytes());
+        buf.extend(b"{\"id\":8");
+        let mut got = vec![];
+        read_frames(&mut std::io::Cursor::new(buf), |f| {
+            got.push(match f {
+                Frame::Msg(v) => format!("msg {} {}", v["id"], v["meta"]["title"].as_str().unwrap_or("")),
+                Frame::Bad { id, code, .. } => format!("bad {id} {code}"),
+            });
+            true
+        });
+        assert_eq!(got, ["msg 1 ", "bad 2 MESSAGE_TOO_LARGE", "bad 3 BAD_MESSAGE", "msg 4 \u{fffd}", "bad null BAD_MESSAGE", "msg 7 "]);
     }
 
     #[test]
@@ -1226,10 +1419,8 @@ mod tests {
         // 宿主启动时真的能拿到（unix 上跑一下包装脚本）
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
             let fake = dir.path().join("fake-captae");
-            std::fs::write(&fake, "#!/bin/sh\nprintf '%s|%s' \"$CAPTAE_HOME\" \"$1\"\n").unwrap();
-            std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+            crate::tools::testkit::write_script(&fake, &"#!/bin/sh\nprintf '%s|%s' \"$CAPTAE_HOME\" \"$1\"\n");
             let run = Install { exe: fake, ..portable.clone() };
             assert!(ensure(&run).unwrap());
             let out = std::process::Command::new(run.wrapper()).output().unwrap();
@@ -1422,6 +1613,41 @@ mod tests {
     }
 
     /// 宿主转给桌面端的招呼：认出来的浏览器为准，认不出时用插件自己报的
+    /// 存网页：插件经宿主分块交文件（文字两块、缩略图 base64 一块），再让桌面端放进素材库
+    #[tokio::test]
+    async fn web_page_goes_through_host_into_library() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::portable(dir.path());
+        let core = crate::Core::open(crate::Options { paths: paths.clone(), sidecar_dir: None, restore: false }).await.unwrap();
+        crate::api::serve(core.clone(), std::sync::Arc::new(|_| {})).await.unwrap();
+        let host = Host { paths: paths.clone(), sidecar_dir: None, browser: None, stale: Default::default(), busy: Default::default() };
+        let session = "5b1c2f0e-1111-2222-3333-444455556666";
+        host.handle("web-put", &json!({"session": session, "path": "page.html", "text": "<!DOCTYPE html><p>前半", "append": false})).await.unwrap();
+        host.handle("web-put", &json!({"session": session, "path": "page.html", "text": "后半</p>", "append": true})).await.unwrap();
+        host.handle("web-put", &json!({"session": session, "path": "thumb.jpg", "b64": "/9j/4AAQ", "append": false})).await.unwrap();
+        // 坏的路径、坏的会话编号都拒绝
+        assert!(host.handle("web-put", &json!({"session": session, "path": "../x.html", "text": "x"})).await.is_err());
+        assert!(host.handle("web-put", &json!({"session": "../../x", "path": "a.html", "text": "x"})).await.is_err());
+        let r = host.handle("web-import", &json!({"session": session, "kind": "page", "meta": {"title": "测试网页", "url": "https://example.com/a", "desc": "正文", "name": "测试网页"}})).await.unwrap();
+        let a = core.lib.get(r["id"].as_i64().unwrap()).unwrap().unwrap();
+        assert_eq!((a.kind.as_str(), a.title.as_str(), a.src.as_str()), ("page", "测试网页", "example.com"));
+        assert_eq!(std::fs::read_to_string(&a.path).unwrap(), "<!DOCTYPE html><p>前半后半</p>");
+        assert_eq!(std::fs::read(a.thumb.unwrap()).unwrap(), [0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]);
+        assert!(a.path.starts_with(&paths.documents));
+        // 网页和整站一起查
+        assert_eq!(core.lib.query(&crate::library::Query { kind: Some("web".into()), ..Default::default() }).unwrap().1, 1);
+        // 同一个会话再交一次（插件没收到上一次的回话）：回同一个编号，不再放一份
+        let again = host.handle("web-import", &json!({"session": session, "kind": "page", "meta": {"title": "测试网页"}})).await.unwrap();
+        assert_eq!(again["id"], r["id"]);
+        assert_eq!(core.lib.query(&crate::library::Query { kind: Some("web".into()), ..Default::default() }).unwrap().1, 1);
+        // 取消以后才到的块不再写，不把暂存文件夹建回来
+        let s2 = "6b1c2f0e-1111-2222-3333-444455556666";
+        host.handle("web-put", &json!({"session": s2, "path": "page.html", "text": "a", "append": false})).await.unwrap();
+        host.handle("web-cancel", &json!({"session": s2})).await.unwrap();
+        assert!(host.handle("web-put", &json!({"session": s2, "path": "page.html", "text": "b", "append": true})).await.is_err());
+        assert!(!crate::web::incoming(&paths).join(s2).exists());
+    }
+
     #[tokio::test]
     async fn hello_carries_detected_browser() {
         let dir = tempfile::tempdir().unwrap();
@@ -1429,8 +1655,12 @@ mod tests {
         let core = crate::Core::open(crate::Options { paths: paths.clone(), sidecar_dir: None, restore: false }).await.unwrap();
         crate::api::serve(core.clone(), std::sync::Arc::new(|_| {})).await.unwrap();
         let hello = json!({"type": "hello", "version": "0.4.0", "browser": "chrome"});
-        let host = Host { paths: paths.clone(), sidecar_dir: None, browser: Some("arc") };
-        assert_eq!(host.handle("hello", &hello).await.unwrap()["app"], true);
+        let host = Host { paths: paths.clone(), sidecar_dir: None, browser: Some("arc"), stale: Default::default(), busy: Default::default() };
+        let r = host.handle("hello", &hello).await.unwrap();
+        assert_eq!(r["app"], true);
+        // 回复里带着正在运行的 Captae 的版本；和宿主同一个版本，宿主不用退出
+        assert_eq!(r["appVersion"], env!("CARGO_PKG_VERSION"));
+        assert!(!host.stale.load(std::sync::atomic::Ordering::SeqCst));
         let s = core.extension_status();
         assert!(s.connected);
         assert_eq!((s.browser.as_deref(), s.version.as_deref()), (Some("arc"), Some("0.4.0")));
@@ -1441,6 +1671,13 @@ mod tests {
         let host = Host { browser: Some("edge"), ..host };
         host.handle("hello", &json!({"type": "hello", "test": true})).await.unwrap();
         assert_eq!(core.extension_status().browser.as_deref(), Some("chrome"));
+        // 旧版插件不报 caps；新版报 login（在浏览器里登录）
+        assert!(!core.extension_status().can_login());
+        host.handle("hello", &json!({"type": "hello", "version": "0.4.0", "browser": "chrome", "caps": ["login"]})).await.unwrap();
+        assert!(core.extension_status().can_login());
+        // 在浏览器里登录：桌面端没登记（这个测试里没有登录窗口）时插件收到 LOGIN_GONE
+        let e = host.handle("login-begin", &json!({"token": "t"})).await.unwrap_err();
+        assert_eq!(crate::errors::code_in(&e), Some("LOGIN_GONE"));
     }
 
     #[test]
@@ -1471,6 +1708,38 @@ mod tests {
         assert_eq!(r["assetId"].as_i64(), Some(id));
         let r = check(&lib, &paths, &CheckReq { urls: vec!["https://a.com/other.mp4".into()], page_url: None }).unwrap();
         assert_eq!(r["found"], false);
+    }
+
+    /// 存下的网页、复刻的整站的来源就是网页地址：插件查重不认它们（原来对这个网页上的视频说「下载过了」）
+    #[test]
+    fn check_skips_saved_pages_and_sites() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::portable(dir.path());
+        paths.ensure().unwrap();
+        let lib = Library::memory().unwrap();
+        let page = "https://b.com/watch?v=1";
+        std::fs::create_dir_all(&paths.documents).unwrap();
+        let html = paths.documents.join("p.html");
+        std::fs::write(&html, b"<p>").unwrap();
+        let site = paths.documents.join("site");
+        std::fs::create_dir_all(&site).unwrap();
+        for (kind, path) in [("page", html), ("site", site)] {
+            lib.add(&crate::library::NewAsset { kind: kind.into(), title: kind.into(), source_url: page.into(), page_url: page.into(), path, ..Default::default() }).unwrap();
+        }
+        // 视频链接、网页地址都查不到
+        for req in [CheckReq { urls: vec![page.into()], page_url: None }, CheckReq { urls: vec!["https://b.com/v.mp4".into()], page_url: Some(page.into()) }] {
+            assert_eq!(check(&lib, &paths, &req).unwrap()["found"], false);
+        }
+        assert!(lib.find_by_url(page, true).unwrap().is_none());
+        // 同一个网页下过的视频照样认（网页、整站比它新也一样）
+        let file = paths.movies.join("v.mp4");
+        std::fs::write(&file, b"x").unwrap();
+        let vid = lib.add(&crate::library::NewAsset { kind: "video".into(), title: "V".into(), source_url: page.into(), page_url: page.into(), path: file, ..Default::default() }).unwrap();
+        let html2 = paths.documents.join("p2.html");
+        std::fs::write(&html2, b"<p>").unwrap();
+        lib.add(&crate::library::NewAsset { kind: "page".into(), title: "p2".into(), source_url: page.into(), page_url: page.into(), path: html2, ..Default::default() }).unwrap();
+        assert_eq!(check(&lib, &paths, &CheckReq { urls: vec![page.into()], page_url: None }).unwrap()["assetId"].as_i64(), Some(vid));
+        assert_eq!(lib.find_by_url(page, true).unwrap().map(|a| a.id), Some(vid));
     }
 }
 

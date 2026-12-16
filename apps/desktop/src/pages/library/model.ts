@@ -6,8 +6,8 @@ import { isMac } from "@/lib/os";
 
 /* ---------------- 后端的结构（crates/captae-core/src/library.rs 的 Asset，字段名照 serde 原样） ---------------- */
 
-/** video / audio / image；后端还可能有 subtitle、other（AI 助手、预设导入的文件） */
-export type AssetKind = "video" | "audio" | "image" | "subtitle" | "other";
+/** video / audio / image；page 是插件存下的网页（一个 .html），site 是插件复刻的整站（一个文件夹）；后端还可能有 subtitle、other（AI 助手、预设导入的文件） */
+export type AssetKind = "video" | "audio" | "image" | "page" | "site" | "subtitle" | "other";
 
 export type Asset = {
   id: number;
@@ -47,6 +47,12 @@ export type Asset = {
   day: number;
   /** 文件还在不在原来的地方 */
   exists: boolean;
+  /** 分类（没有就是未分类） */
+  category_id?: number | null;
+  /** 分类是谁定的：空 = 还没整理过 / ai / user（用户亲手放的，AI 不再动） */
+  category_by?: string;
+  /** tags 里哪些是 AI 加的 */
+  ai_tags?: string[];
 };
 
 /** library_query 的返回：这一页、符合筛选的总数、库里一共多少、筛选条要用的来源和标签（按数量排） */
@@ -66,9 +72,11 @@ export type NewFile = { path: string; assetId: number };
 
 /* ---------------- 筛选和查询 ---------------- */
 
-export type KindFilter = "" | "video" | "audio" | "image";
-export type Filters = { kind: KindFilter; site: string; days: 0 | 1 | 7 | 30; tag: string; q: string };
-export const NO_FILTERS: Filters = { kind: "", site: "", days: 0, tag: "", q: "" };
+/** web：网页和整站（后端按 page、site 两种一起查） */
+export type KindFilter = "" | "video" | "audio" | "image" | "web";
+/** cat：按分类筛，"" 不筛、"none" 未分类、或分类 id（字符串） */
+export type Filters = { kind: KindFilter; site: string; days: 0 | 1 | 7 | 30; tag: string; q: string; cat: string };
+export const NO_FILTERS: Filters = { kind: "", site: "", days: 0, tag: "", q: "", cat: "" };
 
 /** 一页多少条：和旧界面一样 60，往下滚到底附近再要下一页 */
 export const PAGE = 60;
@@ -80,6 +88,7 @@ export function queryOf(f: Filters, offset: number, limit: number): Record<strin
   if (f.site) q.site = f.site;
   if (f.days) q.days = f.days;
   if (f.tag) q.tags = [f.tag];
+  if (f.cat) q.cat = f.cat === "none" ? 0 : Number(f.cat);
   const text = f.q.trim();
   if (text) q.q = text;
   return q;
@@ -87,7 +96,7 @@ export function queryOf(f: Filters, offset: number, limit: number): Record<strin
 
 /** 除了类型以外还筛了什么（类型在分段控件上已经看得见） */
 export const extraFilters = (f: Filters) => !!(f.site || f.days || f.tag);
-export const anyFilter = (f: Filters) => !!(f.kind || f.site || f.days || f.tag || f.q.trim());
+export const anyFilter = (f: Filters) => !!(f.kind || f.site || f.days || f.tag || f.cat || f.q.trim());
 
 /** 时间筛选的几档；label 是原文，显示时 t(label)。「今天」加了说明：lib/format.ts 的「今天」嵌在句子里（英文小写），这里是单独的选项 */
 export const DAYS: { v: Filters["days"]; label: Key }[] = [
@@ -111,12 +120,14 @@ const NO_MATCH: Record<KindFilter, Key> = {
   video: N_("没有符合条件的视频"),
   audio: N_("没有符合条件的音频"),
   image: N_("没有符合条件的图片"),
+  web: N_("没有符合条件的网页"),
 };
 
 /** 空列表的说明：库是空的 / 没有匹配的 */
 export function emptyText(all: number, f: Filters): { title: string; text: string; clear: boolean } {
   if (!all && !anyFilter(f)) return { title: t("素材库还是空的"), text: t("下载完成的视频、音乐和图片都会自动放进来"), clear: false };
   if (f.q.trim()) return { title: t("没有找到"), text: t("可以搜标题、简介、标签和字幕里的话，换个词试试"), clear: true };
+  if (f.cat && !extraFilters(f) && !f.kind) return f.cat === "none" ? { title: t("都分好类了"), text: t("没有未分类的素材"), clear: false } : { title: t("这个分类里还没有素材"), text: t("在素材详情里可以把素材放进这个分类"), clear: false };
   return { title: t(NO_MATCH[f.kind] ?? NO_MATCH[""]), text: t("换个筛选条件试试"), clear: extraFilters(f) || !!f.kind };
 }
 
@@ -127,6 +138,8 @@ export const KIND_NAME: Record<AssetKind, Key> = {
   video: N_("视频§一条素材的种类"),
   audio: N_("音频§一条素材的种类"),
   image: N_("图片§一条素材的种类"),
+  page: N_("网页§一条素材的种类"),
+  site: N_("整站§一条素材的种类"),
   subtitle: N_("字幕"),
   other: N_("文件§一条素材的种类"),
 };
@@ -134,6 +147,11 @@ export const kindName = (a: Asset) => t(KIND_NAME[a.type as AssetKind] ?? KIND_N
 export const isVideo = (a: Asset) => a.type === "video";
 export const isAudio = (a: Asset) => a.type === "audio";
 export const isImage = (a: Asset) => a.type === "image";
+/** 插件存下的网页、复刻的整站：没有时长、分辨率，不能转换、剪辑、发给 AI */
+export const isWeb = (a: Asset) => a.type === "page" || a.type === "site";
+/** 复刻的整站：一个文件夹，打开时由 Captae 在本机回放（site.rs）。fmt 存的是录了几页（表结构不改，见 web.rs） */
+export const isSite = (a: Asset) => a.type === "site";
+export const sitePages = (a: Asset) => Math.max(1, Number(a.fmt) || 1);
 /** 有声音、有时长的：能剪辑、能做字幕 */
 export const isMedia = (a: Asset) => a.type === "video" || a.type === "audio";
 
@@ -149,7 +167,8 @@ export const sourceUrl = (a: Asset) => (/^https?:\/\//i.test(a.page) ? a.page : 
 export const siteName = (a: Asset) => tAny(a.src || "本地");
 
 /** 卡片第二行：图片写尺寸，其余写格式 */
-export const metaFmt = (a: Asset) => (isImage(a) && a.res && a.res !== "—" ? a.res : a.fmt || kindName(a));
+export const metaFmt = (a: Asset) =>
+  isSite(a) ? t("整站 · {n} 页", { n: sitePages(a) }) : isImage(a) && a.res && a.res !== "—" ? a.res : a.fmt || kindName(a);
 
 // 日期、时间：简体中文照原来的写法拼（「11月21日」「2026年11月21日 19:46」，一字不差），其他语言用 Intl，一律 24 小时制（docs/I18N.md 2.5）
 const zh = () => lang() === "zh-CN";

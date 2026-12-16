@@ -19,6 +19,8 @@ pub struct Paths {
     pub music: PathBuf,
     /// 图片 › Captae
     pub pictures: PathBuf,
+    /// 文稿 › Captae（Windows、Linux 叫「文档」）：插件存下的网页、复刻的整站（web.rs）。用到时才建
+    pub documents: PathBuf,
     /// 缩略图缓存
     pub thumbs: PathBuf,
     /// Share to Agent 打包目录
@@ -46,15 +48,16 @@ impl Paths {
         let movies = ud.video_dir().map(Path::to_path_buf).unwrap_or_else(|| home.join(videos));
         let music = ud.audio_dir().map(Path::to_path_buf).unwrap_or_else(|| home.join("Music"));
         let pics = ud.picture_dir().map(Path::to_path_buf).unwrap_or_else(|| home.join("Pictures"));
-        Ok(Self::under(data, movies.join("Captae"), music.join("Captae"), pics.join("Captae")))
+        let docs = ud.document_dir().map(Path::to_path_buf).unwrap_or_else(|| home.join("Documents"));
+        Ok(Self::under(data, movies.join("Captae"), music.join("Captae"), pics.join("Captae"), docs.join("Captae")))
     }
 
     /// 测试和便携模式：全部放在一个目录下面。
     pub fn portable(root: &Path) -> Self {
-        Self::under(root.join("data"), root.join("Movies"), root.join("Music"), root.join("Pictures"))
+        Self::under(root.join("data"), root.join("Movies"), root.join("Music"), root.join("Pictures"), root.join("Documents"))
     }
 
-    fn under(data: PathBuf, movies: PathBuf, music: PathBuf, pictures: PathBuf) -> Self {
+    fn under(data: PathBuf, movies: PathBuf, music: PathBuf, pictures: PathBuf, documents: PathBuf) -> Self {
         Paths {
             work: data.join("work"),
             thumbs: data.join("thumbs"),
@@ -63,6 +66,7 @@ impl Paths {
             movies,
             music,
             pictures,
+            documents,
         }
     }
 
@@ -99,6 +103,7 @@ impl Paths {
         match kind {
             "audio" => &self.music,
             "image" => &self.pictures,
+            "page" | "site" => &self.documents,
             _ => &self.movies,
         }
     }
@@ -108,7 +113,8 @@ impl Paths {
     /// Windows、Linux 的视频文件夹叫「视频」（英文 Videos），音乐、图片和 macOS 一样
     pub fn human_dir(&self, p: &Path) -> String {
         let movies = if cfg!(target_os = "macos") { crate::tr!("影片 › Captae") } else { crate::tr!("视频 › Captae") };
-        let pairs = [(&self.movies, movies), (&self.music, crate::tr!("音乐 › Captae")), (&self.pictures, crate::tr!("图片 › Captae"))];
+        let docs = if cfg!(target_os = "macos") { crate::tr!("文稿 › Captae") } else { crate::tr!("文档 › Captae") };
+        let pairs = [(&self.movies, movies), (&self.music, crate::tr!("音乐 › Captae")), (&self.pictures, crate::tr!("图片 › Captae")), (&self.documents, docs)];
         for (d, label) in pairs {
             if p.starts_with(d) {
                 return label;
@@ -127,6 +133,10 @@ pub struct Settings {
     pub threads: u32,
     /// 剪贴板监听
     pub clipboard: bool,
+    /// 看过「下载微信视频号之前」的说明（会用元宝账号、画质是预览档）：看过才下视频号（channels.rs），插件、AI 助手交来的也一样
+    pub channels_ack: bool,
+    /// 重新编码成 H.264 时先用显卡（转换、嵌字幕、精确剪、拼接、剪出这一句；ffmpeg.rs 的 `video_encoder`），编不了自动换回 libx264。默认开
+    pub hw_encode: bool,
     /// 允许 AI 助手使用 Captae（MCP 总开关）
     pub mcp_on: bool,
     /// 高级模式：agent 可以直接传 ffmpeg / yt-dlp / aria2 参数
@@ -137,10 +147,22 @@ pub struct Settings {
     pub pick_seconds: u32,
     /// faster-whisper 模型
     pub whisper_model: String,
-    /// 字幕翻译用的 OpenAI 兼容接口（本地 Ollama 或远程），为空就不提供翻译
+    /// 「AI 模型」：OpenAI 兼容接口（DeepSeek、OpenAI、本地 Ollama……），字幕翻译和素材库分类共用。地址或模型为空就不提供这两样
     pub llm_base_url: String,
     pub llm_model: String,
+    /// 密钥：不写进 settings.json，单独存在同一目录的 secrets.json（权限 600），见 `save` / `load`。
+    /// 界面拿不到它（序列化时跳过），只拿到 `llm_key_hint`；界面发来的 `llmApiKey` 照常收（填新的密钥）
+    #[serde(skip_serializing)]
     pub llm_api_key: String,
+    /// 密钥的提示（「…3f9a」），给界面显示「已设置」用。由 `with_hint` 算，不存盘
+    #[serde(skip_deserializing)]
+    pub llm_key_hint: String,
+    /// 这个模型能不能看图：空 = 还不知道 / yes / no（设置里「测试连接」时测出来，见 llm.rs）
+    pub llm_vision: String,
+    /// 素材库整理过以后，新下载的自动放进分类（categorize.rs）
+    pub ai_auto_categorize: bool,
+    /// 分类时，标题、简介看不出内容的素材附上封面给模型看
+    pub ai_send_covers: bool,
     /// 自定义工具路径，为空时依次找：随包 sidecar → PATH
     pub ytdlp_path: String,
     pub ffmpeg_path: String,
@@ -157,6 +179,9 @@ pub struct Settings {
     pub js_runtime_path: String,
     /// 每天自动检查一次下载引擎（yt-dlp）有没有新版
     pub auto_update: bool,
+    /// 自动更新 Captae 本身（桌面端 app_update.rs）：查到新版就在后台下载、验签，下次正常退出时装上。
+    /// 关掉以后照样每天查，只是不自动下载，要用户自己点。和上面 yt-dlp 的 `auto_update` 是两回事
+    pub app_auto_update: bool,
     /// 代理：system 跟随系统 / none 不用代理 / manual 手动指定
     pub proxy_mode: String,
     /// 手动代理地址，如 http://127.0.0.1:7890、socks5://127.0.0.1:1080（proxy_mode 为 manual 时用）
@@ -174,6 +199,8 @@ impl Default for Settings {
             concurrency: 3,
             threads: 16,
             clipboard: true,
+            channels_ack: false,
+            hw_encode: true,
             mcp_on: true,
             adv: false,
             tools_off: vec![],
@@ -182,6 +209,10 @@ impl Default for Settings {
             llm_base_url: String::new(),
             llm_model: String::new(),
             llm_api_key: String::new(),
+            llm_key_hint: String::new(),
+            llm_vision: String::new(),
+            ai_auto_categorize: true,
+            ai_send_covers: true,
             ytdlp_path: String::new(),
             ffmpeg_path: String::new(),
             aria2_path: String::new(),
@@ -191,6 +222,7 @@ impl Default for Settings {
             browser: "chrome".into(),
             js_runtime_path: String::new(),
             auto_update: true,
+            app_auto_update: true,
             proxy_mode: "system".into(),
             proxy_url: String::new(),
             cookies_from_browser: String::new(),
@@ -200,15 +232,68 @@ impl Default for Settings {
 }
 
 impl Settings {
-    pub fn load(p: &Path) -> Settings {
-        std::fs::read(p).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    /// 密钥文件：和 settings.json 同一个目录
+    pub fn secrets_path(p: &Path) -> PathBuf {
+        p.with_file_name("secrets.json")
     }
+
+    pub fn load(p: &Path) -> Settings {
+        let raw: Option<serde_json::Value> = std::fs::read(p).ok().and_then(|b| serde_json::from_slice(&b).ok());
+        let mut s: Settings = raw.clone().and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default();
+        let sp = Self::secrets_path(p);
+        match std::fs::read(&sp).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()) {
+            Some(v) => s.llm_api_key = v["llmApiKey"].as_str().unwrap_or("").to_string(),
+            // 旧版把密钥写在 settings.json 里：挪到 secrets.json，settings.json 去掉它（失败了下次再挪，这次照常用）
+            None if !s.llm_api_key.is_empty() && raw.as_ref().is_some_and(|v| v.get("llmApiKey").is_some()) => {
+                if let Err(e) = s.save(p) {
+                    tracing::warn!("把密钥挪到 secrets.json 失败：{e}");
+                }
+            }
+            None => {}
+        }
+        s.with_hint()
+    }
+
+    /// 算好给界面看的密钥提示
+    pub fn with_hint(mut self) -> Self {
+        let k = self.llm_api_key.trim();
+        self.llm_key_hint = if k.is_empty() {
+            String::new()
+        } else {
+            let tail: String = k.chars().rev().take(4).collect::<Vec<_>>().into_iter().rev().collect();
+            format!("…{tail}")
+        };
+        self
+    }
+
     pub fn save(&self, p: &Path) -> Result<()> {
+        let mut v = serde_json::to_value(self)?;
+        if let Some(o) = v.as_object_mut() {
+            o.remove("llmKeyHint");
+        }
+        write_private(&Self::secrets_path(p), &serde_json::to_vec_pretty(&serde_json::json!({"llmApiKey": self.llm_api_key.trim()}))?)?;
         let tmp = p.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(self)?)?;
+        std::fs::write(&tmp, serde_json::to_vec_pretty(&v)?)?;
         std::fs::rename(tmp, p)?;
         Ok(())
     }
+}
+
+/// 只有自己能读写的文件（unix 600；Windows 上数据目录在 %LOCALAPPDATA%，本来只有这个用户能读）。先写临时文件再换过去
+fn write_private(p: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    let tmp = p.with_extension("json.tmp");
+    let _ = std::fs::remove_file(&tmp);
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    let mut f = o.open(&tmp)?;
+    f.write_all(bytes)?;
+    f.sync_all()?;
+    drop(f);
+    std::fs::rename(&tmp, p)?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -228,6 +313,41 @@ mod tests {
             assert_eq!(p.human_dir(&p.pictures.join("a.jpg")), "Pictures › Captae");
         });
         assert_eq!(p.human_dir(Path::new("/nonexistent/x/a.mp4")), "/nonexistent/x");
+    }
+
+    /// 密钥不进 settings.json：存在 secrets.json（600），读回来照样有；旧版写在 settings.json 里的打开时挪过去
+    #[test]
+    fn api_key_lives_in_secrets_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("settings.json");
+        let s = Settings { llm_base_url: "https://api.deepseek.com".into(), llm_api_key: "sk-test-1234abcd".into(), ..Default::default() };
+        s.save(&p).unwrap();
+        let text = std::fs::read_to_string(&p).unwrap();
+        assert!(!text.contains("sk-test") && !text.contains("llmApiKey") && !text.contains("llmKeyHint"), "{text}");
+        assert!(std::fs::read_to_string(Settings::secrets_path(&p)).unwrap().contains("sk-test-1234abcd"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(Settings::secrets_path(&p)).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        let back = Settings::load(&p);
+        assert_eq!((back.llm_api_key.as_str(), back.llm_key_hint.as_str()), ("sk-test-1234abcd", "…abcd"));
+        // 给界面的 JSON 里没有密钥，只有提示
+        let ui = serde_json::to_value(&back).unwrap();
+        assert!(ui.get("llmApiKey").is_none());
+        assert_eq!(ui["llmKeyHint"], "…abcd");
+        // 界面发来新的密钥照常收
+        let patched: Settings = serde_json::from_value(serde_json::json!({"llmApiKey": "sk-new"})).unwrap();
+        assert_eq!(patched.llm_api_key, "sk-new");
+
+        // 旧版：密钥在 settings.json 里，没有 secrets.json
+        let old = dir.path().join("old").join("settings.json");
+        std::fs::create_dir_all(old.parent().unwrap()).unwrap();
+        std::fs::write(&old, r#"{"llmBaseUrl":"http://localhost:11434/v1","llmModel":"qwen","llmApiKey":"sk-old-9999"}"#).unwrap();
+        let s = Settings::load(&old);
+        assert_eq!(s.llm_api_key, "sk-old-9999");
+        assert!(!std::fs::read_to_string(&old).unwrap().contains("sk-old"), "打开以后 settings.json 里不再有密钥");
+        assert_eq!(Settings::load(&old).llm_api_key, "sk-old-9999");
     }
 
     /// 默认数据目录（不设 CAPTAE_HOME 时）：Windows 在 %LOCALAPPDATA%\Captae\data，Linux 在 XDG 数据目录，macOS 照旧

@@ -127,6 +127,9 @@ pub const TOOLS: &[ToolDef] = &[
                     "wait": {"type": "boolean", "default": true, "description": "Wait for the download to finish before returning. With false, the job id is returned right away"},
                     "items": {"type": "array", "items": {"type": "string"}, "description": "Entries to download from a playlist or a post with several videos: the entries[].id or the number n returned earlier, or [\"all\"] for all of them. If left out and the link is a list, the call first returns status=choose with entries, so you (or the user) can choose"},
                     "record_live": {"type": "boolean", "default": false, "description": "If the link is a live stream in progress, record it from now on. Recording stops automatically after max_minutes, the recorded part is saved as a playable file in the library, and its path is returned (it also returns early if the stream ends or the user clicks “Stop and save” in Captae). Without it, a live stream stops the download with error code live"},
+                    "start": {"type": ["number", "string"], "description": "Download only part of the video, starting here: seconds (90) or a time (\"1:30\", \"1:02:03\"). Web pages download just that part; direct links and m3u8 are downloaded whole and then cut, keeping only the part. Leave out start and end for the whole video"},
+                    "end": {"type": ["number", "string"], "description": "Download only part of the video, ending here (same formats as start). Leave it out to go to the end"},
+                    "precise": {"type": "boolean", "default": false, "description": "With start/end: cut at the exact frame (re-encodes, slower). By default it cuts at keyframes, so the part may start a little early"},
                     "max_minutes": {"type": "number", "exclusiveMinimum": 0, "maximum": 180, "default": 10, "description": "Maximum length in minutes when recording a live stream (record_live: true). Decimals are allowed. Defaults to 10 minutes, at most 180; more than 180 fails with BAD_ARGS"},
                     "ytdlp_args": {"type": "array", "items": {"type": "string"}, "description": "[Advanced mode] Extra yt-dlp arguments"},
                     "aria2_args": {"type": "array", "items": {"type": "string"}, "description": "[Advanced mode] Extra aria2c arguments"},
@@ -159,6 +162,7 @@ pub const TOOLS: &[ToolDef] = &[
                 "language": {"type": "string", "description": "Language code, such as zh or en. Leave it out to detect it automatically"},
                 "format": {"type": "string", "enum": ["srt", "vtt", "txt"], "default": "srt"},
                 "translate_to": {"type": "string", "description": "Language to translate into. Requires the user to set up a translation service in Captae's settings"},
+                "bilingual": {"type": "boolean", "default": false, "description": "With translate_to: keep the original under each translated line (two lines per subtitle; when burned in, the original is smaller)"},
                 "burn": {"type": "boolean", "default": false, "description": "Also make a copy of the video with the subtitles burned in"}
             })), output_props("subtitle file"))})
         },
@@ -200,15 +204,55 @@ pub const TOOLS: &[ToolDef] = &[
         schema: || {
             json!({"type": "object", "properties": {
                 "q": {"type": "string", "description": "Keywords"},
-                "type": {"type": "string", "enum": ["video", "audio", "image"]},
+                "type": {"type": "string", "enum": ["video", "audio", "image", "page", "site", "web"], "description": "page: a web page saved from the browser extension (one self-contained HTML file); site: a site cloned by the browser extension (a folder); web: page and site together"},
                 "source": {"type": "string", "description": "Source site as shown in the library, such as YouTube, 哔哩哔哩 (Bilibili) or blender.org"},
                 "format": {"type": "string", "description": "Such as MP4, MP3 or JPG"},
                 "days": {"type": "integer", "description": "Downloaded within the last N days"},
                 "since": {"type": "string", "description": "Downloaded on or after this date (YYYY-MM-DD)"},
                 "tags": {"type": "array", "items": {"type": "string"}},
+                "category": {"type": "string", "description": "Only items in this category (the name from library_categories)"},
                 "limit": {"type": "integer", "default": 20, "maximum": 200}
             }})
         },
+    },
+    ToolDef {
+        name: "search_cues",
+        label: crate::tr_key!("搜字幕里说的话"),
+        description: "Search what is said in the subtitles of the user's library. Returns the items that say it, newest first, and for each one up to `per` matching lines with start and end times in seconds. Only items that already have subtitles in Captae are searched (generate them with the subtitle tool). Use get_cues for all lines of one item, and trim to cut a clip around a line.",
+        read_only: true,
+        schema: || {
+            json!({"type": "object", "properties": {
+                "q": {"type": "string", "description": "Words to look for in the subtitles"},
+                "per": {"type": "integer", "default": 3, "maximum": 20, "description": "Matching lines to return per item"},
+                "limit": {"type": "integer", "default": 10, "maximum": 50, "description": "Items to return"}
+            }, "required": ["q"]})
+        },
+    },
+    ToolDef {
+        name: "get_cues",
+        label: crate::tr_key!("读一条素材的逐句字幕"),
+        description: "Get the timed subtitles of one library item: one entry per line with start and end in seconds. Without `lang`, returns the original language (not a translation). `langs` lists the languages Captae has for it. Empty when the item has no subtitles yet (generate them with the subtitle tool).",
+        read_only: true,
+        schema: || {
+            json!({"type": "object", "properties": {
+                "asset_id": {"type": "integer"},
+                "lang": {"type": "string", "description": "Language code, such as en or zh"}
+            }, "required": ["asset_id"]})
+        },
+    },
+    ToolDef {
+        name: "library_categories",
+        label: crate::tr_key!("查看素材库的分类"),
+        description: "List the categories of the user's library (like folders: each item is in at most one), with how many items each has and how many are uncategorized.",
+        read_only: true,
+        schema: || json!({"type": "object", "properties": {}}),
+    },
+    ToolDef {
+        name: "library_set_category",
+        label: crate::tr_key!("把素材放进分类"),
+        description: "Put an item of the library into a category by name. A category that doesn't exist yet is created. Use an empty name to make the item uncategorized. Captae's automatic sorting won't move items you place this way.",
+        read_only: false,
+        schema: || json!({"type": "object", "properties": merge(target_props(), json!({"category": {"type": "string", "description": "Category name; empty to remove the item from its category"}})), "required": ["category"]}),
     },
     ToolDef {
         name: "library_add_tag",
@@ -307,8 +351,10 @@ fn check_dir(d: &Option<String>) -> Result<Option<PathBuf>> {
     }
 }
 
-fn asset_json(a: &crate::library::Asset) -> Value {
+fn asset_json(a: &crate::library::Asset, cats: &[crate::library::Category]) -> Value {
+    let category = a.category_id.and_then(|id| cats.iter().find(|c| c.id == id)).map(|c| c.name.clone());
     json!({
+        "category": category,
         "asset_id": a.id, "title": a.title, "type": a.kind, "path": a.path, "url": if a.page.is_empty() { &a.url } else { &a.page },
         "source": a.src, "format": a.fmt, "resolution": a.res, "duration": a.duration, "size": a.size, "tags": a.tags,
         "downloaded": a.when, "has_transcript": a.has_transcript
@@ -379,6 +425,15 @@ pub(crate) fn job_result(core: &Core, j: &crate::model::Job) -> Value {
         "duration": asset.as_ref().and_then(|x| x.duration), "resolution": asset.as_ref().map(|x| x.res.clone()),
         "size": asset.as_ref().map(|x| x.size.clone())
     });
+    // 图集：path 是文件夹、asset_id 是第一张；一共几张、几张实况、几张没下成、每张的素材编号另给
+    if let Some(g) = &j.gallery {
+        let ids: Vec<i64> = j.path.as_ref().map(|d| std::fs::read_dir(d).into_iter().flatten().flatten().filter_map(|e| core.lib.by_path(&e.path()).ok().flatten()).filter(|a| a.parent_id.is_none()).map(|a| a.id).collect()).unwrap_or_default();
+        v["gallery"] = json!({"images": g.n, "downloaded": g.done, "live_photos": g.live, "failed": g.failed, "asset_ids": ids});
+    }
+    // 只下了一段：哪一段（秒）
+    if let Some(sec) = &j.section {
+        v["section"] = json!({"start": sec.start, "end": sec.end, "precise": sec.precise});
+    }
     // 录直播：录了多久、为什么停的
     if let Some(r) = &j.rec {
         // note 给 AI 转述给用户，跟着界面语言。full（录满设定的时长、自动停的）是固定字段：命令行按它判断，不看 note 的文字
@@ -416,6 +471,31 @@ fn live_limit(client: &str, a: &Value) -> Result<Option<u64>> {
     }
     // 按秒取整（0.1 分钟 × 60 在浮点里不一定正好是 6）
     Ok(Some(((mins * 60.0).round() as u64).max(1)))
+}
+
+/// 只下一段：`start` / `end` 写秒数或「1:23」，都不写就是整个下载
+fn section_arg(a: &Value) -> Result<Option<crate::model::Section>> {
+    let time = |k: &str| -> Result<Option<f64>> {
+        match a.get(k).filter(|v| !v.is_null()) {
+            None => Ok(None),
+            Some(v) => v
+                .as_f64()
+                .or_else(|| v.as_str().and_then(crate::model::Section::parse_time))
+                .filter(|x| x.is_finite() && *x >= 0.0)
+                .map(Some)
+                .ok_or_else(|| anyhow!("BAD_ARGS: {}", tr!("{name} 要写秒数或时间，比如 90 或 \"1:30\"", name = k))),
+        }
+    };
+    let (start, end) = (time("start")?, time("end")?);
+    if start.is_none() && end.is_none() {
+        if flag(a, "precise") {
+            bail!("BAD_ARGS: {}", tr!("precise 要和 start、end 一起用（只下一段时精确剪切）"));
+        }
+        return Ok(None);
+    }
+    let sec = crate::model::Section { start: start.unwrap_or(0.0), end, precise: flag(a, "precise") };
+    sec.check().map_err(|m| anyhow!("BAD_ARGS: {m}"))?;
+    Ok(Some(sec))
 }
 
 fn flag(a: &Value, k: &str) -> bool {
@@ -534,6 +614,7 @@ async fn dispatch(core: &Core, client: &str, name: &str, a: &Value, adv: bool) -
                 origin: Some(format!("agent:{client}")),
                 raw_args,
                 threads: a.get("aria2_threads").and_then(Value::as_u64).map(|x| x as u32),
+                section: section_arg(a)?,
                 ..Default::default()
             };
             let items = item_list(a);
@@ -616,6 +697,7 @@ async fn dispatch(core: &Core, client: &str, name: &str, a: &Value, adv: bool) -
                 format: s(a, "format").unwrap_or_else(|| "srt".into()),
                 translate_to: s(a, "translate_to"),
                 model: None,
+                bilingual: flag(a, "bilingual"),
             };
             let dst = match s(a, "output") {
                 Some(out) => Some(resolve_output(&p, &out, crate::subtitle::render(&[], &o.format)?.1, adv, flag(a, "overwrite"))?),
@@ -641,7 +723,7 @@ async fn dispatch(core: &Core, client: &str, name: &str, a: &Value, adv: bool) -
                     let mut v = serde_json::to_value(&r)?;
                     // 嵌进画面用字幕内容本身（导出成 TXT 也能烧录）
                     if burn {
-                        let burned = crate::subtitle::burn(&c2, &p2, &r.list, |x| rep.pct(0.6 + x * 0.4)).await?;
+                        let burned = crate::subtitle::burn_result(&c2, &p2, &r, |x| rep.pct(0.6 + x * 0.4)).await?;
                         let bid = c2.import_file(&burned, Some(id), None).await?;
                         v["burned_path"] = json!(burned);
                         v["burned_asset_id"] = json!(bid);
@@ -728,7 +810,43 @@ async fn dispatch(core: &Core, client: &str, name: &str, a: &Value, adv: bool) -
             let mut q: crate::library::Query = serde_json::from_value(a.clone()).unwrap_or_default();
             q.limit = Some(q.limit.unwrap_or(20).min(200));
             let (items, total) = core.lib.query(&q)?;
-            Ok(json!({"count": total, "items": items.iter().map(asset_json).collect::<Vec<_>>()}))
+            let (cats, _) = core.lib.categories()?;
+            Ok(json!({"count": total, "items": items.iter().map(|x| asset_json(x, &cats)).collect::<Vec<_>>()}))
+        }
+        "search_cues" => {
+            let q = s(a, "q").filter(|q| !q.trim().is_empty()).ok_or_else(|| anyhow!("BAD_ARGS: {}", tr!("需要 {name}", name = "q")))?;
+            let per = a.get("per").and_then(Value::as_u64).unwrap_or(3).clamp(1, 20) as usize;
+            let limit = a.get("limit").and_then(Value::as_u64).unwrap_or(10).clamp(1, 50) as usize;
+            let r = core.lib.search_cues(&q, per, limit)?;
+            let (cats, _) = core.lib.categories()?;
+            Ok(json!({
+                "lines": r.total,
+                "items": r.assets,
+                "results": r.groups.iter().map(|g| json!({"item": asset_json(&g.asset, &cats), "lines": g.lines, "more_lines": g.more})).collect::<Vec<_>>()
+            }))
+        }
+        "get_cues" => {
+            let id = a.get("asset_id").and_then(Value::as_i64).ok_or_else(|| anyhow!("BAD_ARGS: {}", tr!("需要 {name}", name = "asset_id")))?;
+            if core.lib.get(id)?.is_none() {
+                bail!(tr!("素材库里没有 id 为 {id} 的素材", id = id));
+            }
+            let (lang, cues) = core.lib.cues(id, s(a, "lang").as_deref())?;
+            let langs: Vec<String> = core.lib.cue_langs(id)?.into_iter().map(|x| x.0).collect();
+            Ok(json!({"asset_id": id, "lang": lang, "langs": langs, "cues": cues}))
+        }
+        "library_categories" => {
+            let (cats, none) = core.lib.categories()?;
+            let v: Vec<Value> = cats.iter().map(|c| json!({"name": c.name, "description": c.desc, "count": c.count})).collect();
+            Ok(json!({"categories": v, "uncategorized": none}))
+        }
+        "library_set_category" => {
+            let (id, _) = target(core, a).await?;
+            let name = a.get("category").and_then(|v| v.as_str()).ok_or_else(|| anyhow!(tr!("需要 {name}", name = "category")))?.trim().to_string();
+            // AI 助手替用户放的算用户亲手放的：自动整理不再动它
+            let cat = if name.is_empty() { None } else { Some(core.lib.add_category(&name, "", "user")?) };
+            core.lib.set_category(&[id], cat, "user")?;
+            core.emit(Event::Library);
+            Ok(json!({"asset_id": id, "category": if name.is_empty() { Value::Null } else { json!(name) }}))
         }
         "library_add_tag" => {
             let (id, _) = target(core, a).await?;
@@ -848,6 +966,20 @@ mod tests {
         assert_eq!(live_limit(CLI_CLIENT, &json!({"max_minutes": 300})).unwrap(), Some(18000));
         assert_eq!(live_limit(CLI_CLIENT, &json!({"max_minutes": 0.1})).unwrap(), Some(6));
         assert!(live_limit(CLI_CLIENT, &json!({"max_minutes": 0})).is_err());
+    }
+
+    #[test]
+    fn section_args() {
+        assert_eq!(section_arg(&json!({})).unwrap(), None);
+        let s = section_arg(&json!({"start": "1:23", "end": 296})).unwrap().unwrap();
+        assert_eq!((s.start, s.end, s.precise), (83.0, Some(296.0), false));
+        let s = section_arg(&json!({"end": "0:30", "precise": true})).unwrap().unwrap();
+        assert_eq!((s.start, s.end, s.precise), (0.0, Some(30.0), true));
+        assert_eq!(section_arg(&json!({"start": 90})).unwrap().unwrap().end, None);
+        for bad in [json!({"start": "abc"}), json!({"start": -1}), json!({"start": 60, "end": 30}), json!({"precise": true}), json!({"start": 0})] {
+            let e = section_arg(&bad).unwrap_err().to_string();
+            assert!(e.starts_with("BAD_ARGS: "), "{bad} → {e}");
+        }
     }
 
     #[test]

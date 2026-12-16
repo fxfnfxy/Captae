@@ -78,6 +78,12 @@ export type Job = {
   path?: string;
   assetId?: number;
   fail?: Failure;
+  /** 只下一段（任务的 fmt 后面也写着「只下 1:23–4:56」） */
+  section?: Section;
+  /** 图集（小红书图文、抖音图集）：一共几张、下好几张、其中几张实况、几张没下成 */
+  gallery?: { n: number; done: number; live?: number; failed?: number };
+  /** 停在选条目时，这个列表是什么：频道、播放列表、播客能订阅；多视频帖子是 post */
+  listKind?: "channel" | "playlist" | "podcast" | "post";
   /** 播放列表 / 多视频帖子：停在 state=pause、phase=probe，等用户选条目 */
   choose?: boolean;
   entries?: Entry[];
@@ -103,9 +109,23 @@ export type Settings = {
   toolsOff: string[];
   pickSeconds: number;
   whisperModel: string;
+  /** 「AI 模型」（OpenAI 兼容接口，字幕翻译和素材库分类共用，core llm.rs） */
   llmBaseUrl: string;
   llmModel: string;
-  llmApiKey: string;
+  /** 密钥后端不发给界面（存在 secrets.json）；只在填新的时候往回发 */
+  llmApiKey?: string;
+  /** 密钥的提示「…3f9a」，空 = 没填 */
+  llmKeyHint?: string;
+  /** 这个模型能不能看图：空 = 不知道 / yes / no（「测试连接」测出来） */
+  llmVision?: string;
+  /** 素材库整理过以后，新下载的自动放进分类 */
+  aiAutoCategorize?: boolean;
+  /** 分类时，看不出内容的素材附上封面给模型看 */
+  aiSendCovers?: boolean;
+  /** 重新编码成 H.264 时先用显卡（转换、嵌字幕、精确剪、拼接），默认开；显卡编不了自动换回普通编码 */
+  hwEncode?: boolean;
+  /** 看过「下载微信视频号之前」的说明（会用元宝账号、画质是预览档），以后不再问 */
+  channelsAck?: boolean;
   ytdlpPath: string;
   ffmpegPath: string;
   aria2Path?: string;
@@ -115,6 +135,8 @@ export type Settings = {
   browser: string;
   jsRuntimePath?: string;
   autoUpdate?: boolean;
+  /** 自动更新 Captae 本身（和上面下载引擎的 autoUpdate 是两回事，后端 app_update.rs） */
+  appAutoUpdate?: boolean;
   proxyMode?: "system" | "none" | "manual";
   proxyUrl?: string;
   /** 也读取浏览器里的登录状态（yt-dlp --cookies-from-browser）：空 = 不读；chrome / safari / edge / brave / firefox / vivaldi / opera / chromium */
@@ -159,7 +181,12 @@ export type AddRequest = {
   /** 浏览器插件带来的 cookies（chrome.cookies.getAll 的结果）和 User-Agent。只给这一次下载用，桌面端界面自己不用 */
   cookies?: unknown[];
   user_agent?: string | null;
+  /** 只下一段（issue #4） */
+  section?: Section | null;
 };
+
+/** 只下视频里的一段（秒）：end 不写就下到最后；precise 精确到帧（重新编码，慢） */
+export type Section = { start: number; end?: number | null; precise?: boolean };
 
 /** 后台任务（转换、字幕、剪辑、预设、安装语音识别）的进度 */
 export type TaskStatus = {
@@ -173,10 +200,15 @@ export type TaskStatus = {
   err?: string;
   note?: string;
   eta?: number;
+  /** 对哪个网页做的（插件按网址下字幕的 subs 任务有） */
+  src?: string;
 };
 
 /** AI 助手调用记录 */
 export type CallRecord = { id: number; at: number; who: string; tool: string; args: unknown; st: "run" | "ok" | "err"; res?: unknown; ms?: number | null };
+
+/** 素材库的一个分类和它下面有几条（core library.rs 的 Category） */
+export type Category = { id: number; name: string; desc: string; sort: number; by: "ai" | "user" | string; count: number };
 
 export type Boot = {
   /** 系统的首选语言里第一个支持的（都不支持时 en）；settings.language 为空时用它 */
@@ -188,6 +220,8 @@ export type Boot = {
   sniffed: Sniffed[];
   presets: Preset[];
   libraryCount: number;
+  /** 素材库的分类（core library.rs 的 Category） */
+  categories?: Category[];
   tools: { name: string; label: string }[];
   calls: CallRecord[];
   mcpCommand: unknown;
@@ -196,6 +230,7 @@ export type Boot = {
 export type CaptaeEvent =
   | { type: "job"; job: Job }
   | { type: "job_removed"; id: number }
+  | { type: "subs"; fresh: number; news: { id: number; title: string; n: number; held?: boolean }[] }
   | { type: "finished"; id: number; title: string; path: string; asset_id?: number | null }
   | { type: "library" }
   | { type: "agent_call"; call: CallRecord }
@@ -210,7 +245,32 @@ export type CaptaeEvent =
   /** 只提示一次的事（比如第一次用 YouTube 账号下载） */
   | { type: "notice"; key: string; title: string; text: string }
   /** 「设置 › 手机」有变化：配对了、撤销了、手机连上 / 断开、开关变了（src-tauri/src/remote_cmds.rs）。页面收到后再调 remote_status */
-  | { type: "remote" };
+  | { type: "remote" }
+  /** Captae 自己的更新状态变了（src-tauri/src/app_update.rs） */
+  | { type: "app_update"; status: AppUpdateStatus };
+
+/** Captae 自己的更新（app_update_status / app_update_check / app_update_download，src-tauri/src/app_update.rs 的 Status） */
+export type AppUpdateStatus = {
+  current: string;
+  state: "idle" | "checking" | "downloading" | "ready" | "available" | "installing";
+  /** 查到的新版本 */
+  latest?: string | null;
+  /** 新版本的更新说明：latest.json 的 notes 原文（一行 JSON：语言 → 一条条），lib/releaseNotes.ts 解析；老版本发的认不出就当没有 */
+  notes?: string | null;
+  /** 下载进度 0–1，不知道总大小时为空 */
+  progress?: number | null;
+  lastCheck?: number | null;
+  /** 上一次出错：查（check）、下载（download）、装（install）哪一步 */
+  error?: { step: "check" | "download" | "install"; message: string; at: number } | null;
+  /** 装不了的原因；为空就是能装 */
+  blocked?: "dmg" | "translocated" | "readonly" | "no_pkexec" | "unsupported" | "test" | null;
+  kind: "app" | "nsis" | "appimage" | "deb" | "unknown";
+  /** 刚从哪个版本更新过来（更新后第一次打开） */
+  updatedFrom?: string | null;
+  /** 下好以后正常退出时会不会自动装 */
+  installOnQuit: boolean;
+  auto: boolean;
+};
 
 /** 一台配对过的手机（captae-remote server::DeviceView） */
 export type RemoteDevice = { id: string; name: string; platform: "ios" | "android" | "other"; pairedAt: number; lastSeen?: number; online: boolean };
@@ -247,6 +307,9 @@ export type LoginBarState = {
   auto: boolean;
   /** 和主界面一样的语言 */
   lang?: string;
+  /** 在浏览器里登录（通行密钥、浏览器里存的密码在这个窗口里用不了）。只在登录时有，验证时是 null。
+   *  ready 平时；waiting 已经在浏览器里打开了登录页，等插件把登录状态交回来（name 是浏览器的名字）；noext 浏览器里的 Captae 插件没连上 */
+  browser?: { state: "ready" | "noext" } | { state: "waiting"; name: string } | null;
 };
 
 /** yt-dlp 用的 JS 运行时（tools.rs 的 JsRuntime） */

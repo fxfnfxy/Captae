@@ -8,11 +8,14 @@ import {
   Cancel01Icon,
   Delete02Icon,
   Download04Icon,
+  File01Icon,
+  FolderCodeIcon,
   Folder01Icon,
   Link01Icon,
   MoreHorizontalIcon,
   PlayIcon,
   PlusSignIcon,
+  SparklesIcon,
   SquareArrowUpRight02Icon,
 } from "@hugeicons/core-free-icons";
 import { AnimatePresence, motion } from "motion/react";
@@ -21,20 +24,23 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { DropdownMenu } from "@/components/ui/dropdown-menu";
 import { SegmentedControl } from "@/components/ui/segmented-control";
+import { Select } from "@/components/ui/select";
 import { Spinner } from "@/components/ui/spinner";
 import { TextField } from "@/components/ui/text-field";
 import { t } from "@/i18n";
 import { fileSrc, invoke, native, platform } from "@/lib/bridge";
 import { bare, home } from "@/lib/format";
 import { getPref, setPref } from "@/lib/prefs";
+import { useApp } from "@/lib/store";
 import { Collapse, Icon, IconSwap, TipIcon } from "@/parts";
-import { addTag, copyLink, moveToTrash, openFile, openSource, redownload, removeTag, REVEAL, revealFile, shareToAI, useOp } from "./act";
+import { addTag, copyLink, moveToTrash, openFile, openProject, openSnapshot, openSource, redownload, removeTag, REVEAL, revealFile, revealProject, shareToAI, useOp } from "./act";
 import { Convert } from "./Convert";
 import { fetchAsset, knownAsset } from "./data";
+import { setCategory } from "./categories";
 import { Cover } from "./Grid";
 import { ConcatOp } from "./Steps";
 import { assetMenu, type Tool } from "./menu";
-import { fullTime, isAudio, isImage, isMedia, isVideo, placeOf, sourceUrl, type Asset } from "./model";
+import { fullTime, isAudio, isImage, isMedia, isSite, isVideo, isWeb, placeOf, sitePages, sourceUrl, type Asset } from "./model";
 import { Subtitle } from "./Subtitle";
 import { Trim } from "./Trim";
 
@@ -54,6 +60,10 @@ export type DetailProps = {
   openTools?: number;
   /** 窄窗口的浮卡有关闭按钮 */
   onClose?: () => void;
+  /** 从某一秒开始播（搜台词时点了一句）：n 每次不同，同一句再点一次也会再跳过去。用完调 onSeeked 清掉，
+   *  免得换了素材再换回来、窄窗口宽窗口来回切（播放器重新挂上）时又从那一秒自己播起来 */
+  seek?: { id: number; at: number; n: number } | null;
+  onSeeked?: () => void;
 };
 
 /** 换素材的交叉淡化：鼠标点 120ms，键盘直接换。退场的那张拿不到新 props，
@@ -74,7 +84,7 @@ export function Detail(p: DetailProps) {
             <TipIcon size="sm" variant="secondary" icon={Cancel01Icon} label={t("关上详情")} onClick={p.onClose} />
           </div>
         )}
-        <Preview a={a} />
+        <Preview a={a} seek={p.seek && p.seek.id === a.id ? p.seek : null} onSeeked={p.onSeeked} />
         <div className="cp-dtitle lib-dtitle">{a.title}</div>
         {a.desc && <p className="cp-desc lib-desc">{a.desc}</p>}
         {!a.exists && (
@@ -149,12 +159,36 @@ function useMediaSrc(path: string, want: boolean): string {
   return direct ? fileSrc(path) : src;
 }
 
-function Preview({ a }: { a: Asset }) {
+function Preview({ a, seek, onSeeked }: { a: Asset; seek?: { at: number; n: number } | null; onSeeked?: () => void }) {
   const [play, setPlay] = useState(false);
   const [bad, setBad] = useState(false);
   const media = useRef<HTMLMediaElement | null>(null);
+  // 要跳到的那一秒：播放器还没挂上、还没读到时长时先记着，读到了再跳（loadedmetadata）
+  const pending = useRef<number | null>(null);
   const keep = (el: HTMLMediaElement | null) => {
     media.current = el;
+    if (el && pending.current != null && el.readyState >= HTMLMediaElement.HAVE_METADATA) {
+      el.currentTime = pending.current;
+      pending.current = null;
+    }
+  };
+  useEffect(() => {
+    if (!seek) return;
+    const m = media.current;
+    if (m && m.readyState >= HTMLMediaElement.HAVE_METADATA) {
+      m.currentTime = seek.at;
+      void m.play().catch(() => undefined);
+    } else {
+      pending.current = seek.at;
+      setPlay(true);
+    }
+    onSeeked?.();
+  }, [seek?.n]); // eslint-disable-line react-hooks/exhaustive-deps
+  const onMeta = (e: { currentTarget: HTMLMediaElement }) => {
+    if (pending.current != null) {
+      e.currentTarget.currentTime = pending.current;
+      pending.current = null;
+    }
   };
   const canPlay = a.exists && (isVideo(a) || isAudio(a));
   const src = useMediaSrc(a.path, play);
@@ -170,11 +204,11 @@ function Preview({ a }: { a: Asset }) {
     <div className="cp-preview lib-preview" data-kind={a.type} data-gone={!a.exists || undefined} data-playing={(play && !bad) || undefined}>
       {play && isVideo(a) && !bad ? (
         // 系统自带的播放控件：键盘、全屏、画中画都有；放不了（MKV 这类 WebKit 不认的报错，WebM 停住不动）就退回「用默认程序打开」
-        <video ref={keep} src={src || undefined} controls autoPlay playsInline onError={() => setBad(true)} />
+        <video ref={keep} src={src || undefined} controls autoPlay playsInline onLoadedMetadata={onMeta} onError={() => setBad(true)} />
       ) : (
         <Cover a={a} bars={44} />
       )}
-      {play && isAudio(a) && !bad && <audio ref={keep} className="lib-audio" src={src || undefined} controls autoPlay onError={() => setBad(true)} />}
+      {play && isAudio(a) && !bad && <audio ref={keep} className="lib-audio" src={src || undefined} controls autoPlay onLoadedMetadata={onMeta} onError={() => setBad(true)} />}
       {canPlay && !play && (
         <button className="cp-play lib-play" aria-label={t("在这里播放")} title="" onClick={() => setPlay(true)}>
           <Icon icon={PlayIcon} size={15} />
@@ -223,9 +257,10 @@ function Actions({ a, onAskTrash, onAskRemove, onTool }: DetailProps) {
     );
   return (
     <div className="cp-dactions">
-      <TipIcon size="sm" variant="secondary" icon={SquareArrowUpRight02Icon} label={t("用默认程序打开")} onClick={() => openFile(a)} />
+      <TipIcon size="sm" variant="secondary" icon={SquareArrowUpRight02Icon} label={isWeb(a) ? t("在浏览器中打开") : t("用默认程序打开")} onClick={() => openFile(a)} />
       <TipIcon size="sm" variant="secondary" icon={Folder01Icon} label={t(REVEAL)} onClick={() => revealFile(a)} />
-      {!isImage(a) && <ShareButton a={a} />}
+      {isSite(a) && <SiteButtons a={a} />}
+      {!isImage(a) && !isWeb(a) && <ShareButton a={a} />}
       {url && <TipIcon size="sm" variant="secondary" icon={Link01Icon} label={t("复制来源链接")} onClick={() => copyLink(a)} />}
       {more}
       <span className="end">
@@ -234,6 +269,37 @@ function Actions({ a, onAskTrash, onAskRemove, onTool }: DetailProps) {
         </Button>
       </span>
     </div>
+  );
+}
+
+/** 复刻的整站：第一页的定格版存成了才给「打开定格版」；有 AI 写的工程（插件里「用 AI 复刻成可改的工程」写的）才给预览、在访达中显示 */
+function SiteButtons({ a }: { a: Asset }) {
+  const [snap, setSnap] = useState<string | null>(null);
+  const [dir, setDir] = useState<string | null>(null);
+  useEffect(() => {
+    let live = true;
+    setSnap(null);
+    setDir(null);
+    invoke<string | null>("site_snapshot", { id: a.id })
+      .then((p) => live && setSnap(p))
+      .catch(() => undefined);
+    invoke<string | null>("site_project_dir", { id: a.id })
+      .then((d) => live && setDir(d))
+      .catch(() => undefined);
+    return () => {
+      live = false;
+    };
+  }, [a.id]);
+  return (
+    <>
+      {snap && <TipIcon size="sm" variant="secondary" icon={File01Icon} label={t("打开定格版（原网站的代码回放不了时看它）")} onClick={() => openSnapshot(snap)} />}
+      {dir && (
+        <>
+          <TipIcon size="sm" variant="secondary" icon={AiBrain01Icon} label={t("预览 AI 复刻的工程")} onClick={() => openProject(a)} />
+          <TipIcon size="sm" variant="secondary" icon={FolderCodeIcon} label={t("在访达中显示 AI 复刻的工程")} onClick={() => revealProject(dir)} />
+        </>
+      )}
+    </>
   );
 }
 
@@ -289,8 +355,17 @@ function Section({ id, title, openSignal, children }: { id: string; title: strin
 function Info({ a, onOpenAsset }: { a: Asset; onOpenAsset: (id: number) => void }) {
   const url = sourceUrl(a);
   const parent = useParent(a.parent_id ?? null);
+  const cats = useApp((s) => s.categories);
   return (
     <dl className="cp-kv lib-kv">
+      {cats.length > 0 && (
+        <>
+          <dt className="lib-cat-dt">{t("分类")}</dt>
+          <dd className="lib-cat-dd">
+            <CategorySelect a={a} />
+          </dd>
+        </>
+      )}
       <dt>{t("来源")}</dt>
       <dd>
         {url ? (
@@ -301,8 +376,8 @@ function Info({ a, onOpenAsset }: { a: Asset; onOpenAsset: (id: number) => void 
           <span className="lib-muted">{t("本地文件")}</span>
         )}
       </dd>
-      <dt>{t("格式")}</dt>
-      <dd>{a.fmt || "—"}</dd>
+      <dt>{isSite(a) ? t("页数") : t("格式")}</dt>
+      <dd>{isSite(a) ? sitePages(a) : a.fmt || "—"}</dd>
       {a.res && a.res !== "—" && (
         <>
           <dt>{isImage(a) ? t("尺寸") : t("分辨率")}</dt>
@@ -317,7 +392,7 @@ function Info({ a, onOpenAsset }: { a: Asset; onOpenAsset: (id: number) => void 
       )}
       <dt>{t("大小")}</dt>
       <dd className="num">{a.size}</dd>
-      <dt>{t("下载于")}</dt>
+      <dt>{isWeb(a) ? t("存于") : t("下载于")}</dt>
       <dd className="num">{fullTime(a.created_at) || a.when}</dd>
       <dt>{t("位置")}</dt>
       <dd>
@@ -342,6 +417,26 @@ function Info({ a, onOpenAsset }: { a: Asset; onOpenAsset: (id: number) => void 
         </>
       )}
     </dl>
+  );
+}
+
+/** 详情里的「分类」：选了就是用户亲手放的（之后自动整理不再动它）。先在本地换上，后端回来再跟着素材库刷新 */
+function CategorySelect({ a }: { a: Asset }) {
+  const cats = useApp((s) => s.categories);
+  const [v, setV] = useState(a.category_id != null ? String(a.category_id) : "");
+  useEffect(() => setV(a.category_id != null ? String(a.category_id) : ""), [a.id, a.category_id]);
+  return (
+    <Select
+      size="sm"
+      aria-label={t("分类")}
+      className="lib-cat-select"
+      value={v}
+      onChange={(x) => {
+        setV(x);
+        setCategory([a.id], x ? Number(x) : null);
+      }}
+      options={[...cats.map((c) => ({ value: String(c.id), label: c.name })), { value: "", label: t("未分类") }]}
+    />
   );
 }
 
@@ -391,7 +486,14 @@ function Tags({ a }: { a: Asset }) {
   return (
     <div className="cp-tags lib-tags">
       {tags.map((tag) => (
-        <Badge key={tag} size="md" className="lib-tag">
+        <Badge
+          key={tag}
+          size="md"
+          className="lib-tag"
+          data-ai={a.ai_tags?.includes(tag) || undefined}
+          title={a.ai_tags?.includes(tag) ? t("AI 加的标签") : undefined}
+          icon={a.ai_tags?.includes(tag) ? <Icon icon={SparklesIcon} size={11} /> : undefined}
+        >
           {tag}
           <button
             className="x"

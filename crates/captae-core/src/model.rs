@@ -133,6 +133,99 @@ pub struct AddRequest {
     /// 浏览器的 User-Agent（和 cookies 一起来，下载时用同一个，网站看到的是同一个浏览器）
     #[serde(skip_serializing_if = "Option::is_none")]
     pub user_agent: Option<String>,
+    /// 只下一段（GitHub issue #4）：网页视频交给 yt-dlp `--download-sections` 只下这一段；
+    /// 直链和 M3U8 整个下完再截出这一段（同素材库的剪辑），只留片段
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub section: Option<Section>,
+    /// 订阅加进来的（subs.rs）：订阅里那一条的编号。跟着任务存进 queue.json：任务编号每次打开 Captae 都重新排，
+    /// 任务结束、被取消时按它回写订阅（选条目拆出来的任务也带着）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sub_item: Option<i64>,
+}
+
+/// 只下视频里的一段：开始、结束（秒）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Section {
+    pub start: f64,
+    /// 不写就下到最后
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub end: Option<f64>,
+    /// 精确到帧（重新编码，慢）；否则按关键帧切，快，起点可能提前一点
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub precise: bool,
+}
+
+impl Section {
+    /// 读一个时间：`83`、`83.5`、`1:23`、`01:02:03`、`1:23.5`。读不了返回 None
+    pub fn parse_time(s: &str) -> Option<f64> {
+        let s = s.trim();
+        if s.is_empty() {
+            return None;
+        }
+        let parts: Vec<&str> = s.split([':', '：']).collect();
+        if parts.len() > 3 {
+            return None;
+        }
+        let mut total = 0.0;
+        for (i, p) in parts.iter().enumerate() {
+            let p = p.trim();
+            let last = i + 1 == parts.len();
+            // 只有最后一节能带小数；前面几节是整数，分钟、秒不超过 59
+            let ok = !p.is_empty() && p.chars().all(|c| c.is_ascii_digit() || (last && c == '.'));
+            let v: f64 = p.parse().ok().filter(|_| ok)?;
+            if i > 0 && v >= 60.0 {
+                return None;
+            }
+            total = total * 60.0 + v;
+        }
+        total.is_finite().then_some(total)
+    }
+
+    /// 读「开始-结束」：`1:23-4:56`、`1:23 – 4:56`、`90~120`、`1:23-`（下到最后）
+    pub fn parse(s: &str, precise: bool) -> Option<Section> {
+        let s = s.trim();
+        let i = s.find(['-', '–', '—', '~', '～'])?;
+        let (a, b) = (&s[..i], &s[i..]);
+        let b = b.trim_start_matches(['-', '–', '—', '~', '～']);
+        let start = if a.trim().is_empty() { 0.0 } else { Section::parse_time(a)? };
+        let end = if b.trim().is_empty() { None } else { Some(Section::parse_time(b)?) };
+        Some(Section { start, end, precise })
+    }
+
+    /// 开始和结束对不对得上，不对时给一句话
+    pub fn check(&self) -> Result<(), String> {
+        if !self.start.is_finite() || self.start < 0.0 {
+            return Err(crate::tr!("开始时间不对"));
+        }
+        if let Some(e) = self.end {
+            if !e.is_finite() || e <= self.start {
+                return Err(crate::tr!("结束时间要晚于开始时间"));
+            }
+        }
+        if self.start == 0.0 && self.end.is_none() {
+            return Err(crate::tr!("从头下到尾就是整个视频，不用选一段"));
+        }
+        Ok(())
+    }
+
+    /// 给人看的时间段：「1:23–4:56」「1:23–结尾」
+    pub fn label(&self) -> String {
+        let t = |x: f64| if x < 0.5 { "0:00".to_string() } else { crate::util::clock(x) };
+        match self.end {
+            Some(e) => format!("{}–{}", t(self.start), t(e)),
+            None => crate::tr!("{start}–结尾", start = t(self.start)),
+        }
+    }
+
+    /// yt-dlp `--download-sections` 的写法：`*83-296`、`*83-inf`
+    pub fn ytdlp(&self) -> String {
+        let n = |x: f64| {
+            let s = format!("{x:.3}");
+            s.trim_end_matches('0').trim_end_matches('.').to_string()
+        };
+        format!("*{}-{}", n(self.start), self.end.map(n).unwrap_or_else(|| "inf".into()))
+    }
 }
 
 impl AddRequest {
@@ -234,6 +327,22 @@ pub enum JobAction {
     Stop,
 }
 
+/// 图集（小红书图文、抖音图集）的进度：一共几张、下好几张、其中几张实况、几张没下成
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GalleryState {
+    pub n: usize,
+    pub done: usize,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub live: usize,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub failed: usize,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct Job {
     pub id: JobId,
@@ -329,6 +438,15 @@ pub struct Job {
     /// yt-dlp 这个任务自己的中间文件目录（`<保存位置>/.captae-tmp/<…>`）：失败、取消时整个删掉
     #[serde(skip)]
     pub tmp: Option<PathBuf>,
+    /// 只下一段（请求里的 `section`，界面上写「只下 1:23–4:56」）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub section: Option<Section>,
+    /// 图集：第几张了（界面上写「第 4/9 张」「9 张，其中 1 张实况」「2 张没下成 · 重试这 2 张」）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gallery: Option<GalleryState>,
+    /// 停在选条目时，这个列表是什么：channel / playlist / podcast 能订阅，post（多视频帖子）不能（subs::list_kind）
+    #[serde(rename = "listKind", skip_serializing_if = "Option::is_none")]
+    pub list_kind: Option<String>,
     #[serde(skip)]
     pub req: AddRequest,
     #[serde(skip)]
@@ -365,6 +483,8 @@ pub enum Event {
     Job { job: Box<Job> },
     /// 任务被移除
     JobRemoved { id: JobId },
+    /// 订阅查出新东西了：fresh 是还没处理的新条目一共几个（侧栏的数字），news 是只提醒的订阅这次出的（弹提示条）
+    Subs { fresh: i64, news: Vec<crate::subs::News> },
     /// 任务完成并入库
     Finished { id: JobId, title: String, path: PathBuf, asset_id: Option<i64> },
     /// 素材库变化
@@ -381,4 +501,42 @@ pub enum Event {
     Settings { settings: crate::config::Settings },
     /// 只提示一次的事（比如第一次用 YouTube 账号下载），界面弹一条提示
     Notice { key: String, title: String, text: String },
+}
+
+#[cfg(test)]
+mod section_tests {
+    use super::Section;
+
+    #[test]
+    fn parse_times() {
+        for (s, v) in [("83", 83.0), ("83.5", 83.5), ("1:23", 83.0), ("01:02:03", 3723.0), ("1:23.5", 83.5), (" 0:00 ", 0.0), ("1：23", 83.0), ("90:00", 5400.0)] {
+            assert_eq!(Section::parse_time(s), Some(v), "{s}");
+        }
+        for s in ["", "abc", "1:60", "1:2:3:4", "1.5:20", "-3", "1::2", "1:"] {
+            assert_eq!(Section::parse_time(s), None, "{s}");
+        }
+    }
+
+    #[test]
+    fn parse_ranges() {
+        assert_eq!(Section::parse("1:23-4:56", false), Some(Section { start: 83.0, end: Some(296.0), precise: false }));
+        assert_eq!(Section::parse("1:23 – 4:56", true), Some(Section { start: 83.0, end: Some(296.0), precise: true }));
+        assert_eq!(Section::parse("90~120", false).unwrap().end, Some(120.0));
+        assert_eq!(Section::parse("1:23-", false).unwrap().end, None);
+        assert_eq!(Section::parse("-0:30", false).unwrap().start, 0.0);
+        assert_eq!(Section::parse("1:23", false), None);
+        assert_eq!(Section::parse("a-b", false), None);
+    }
+
+    #[test]
+    fn checks_and_labels() {
+        assert!(Section { start: 10.0, end: Some(5.0), precise: false }.check().is_err());
+        assert!(Section { start: 0.0, end: None, precise: false }.check().is_err());
+        assert!(Section { start: 0.0, end: Some(30.0), precise: false }.check().is_ok());
+        let s = Section { start: 83.0, end: Some(296.5), precise: false };
+        assert_eq!((s.label(), s.ytdlp()), ("1:23–4:57".to_string(), "*83-296.5".to_string()));
+        let s = Section { start: 0.0, end: None, precise: false };
+        assert_eq!(s.ytdlp(), "*0-inf");
+        assert_eq!(Section { start: 3723.25, end: None, precise: false }.ytdlp(), "*3723.25-inf");
+    }
 }

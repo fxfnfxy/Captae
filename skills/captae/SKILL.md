@@ -12,13 +12,17 @@ Captae is a local media tool installed on the user's computer, and all files sta
 | Tool | When to use it |
 |---|---|
 | `download` | The user gives you a link and wants to save it. Pages on YouTube, Bilibili and other sites, direct media links and m3u8 all work. By default it waits until the download finishes and returns `path`, `asset_id` and `type` (video / audio / image). For playlists and posts with several videos, see “Playlists and live streams” below |
-| `library_query` | The user says “the one I downloaded before” or “find xx”. `q` searches titles, descriptions, tags and speech transcripts; you can filter by `type`, `source` (source site), `days` and `tags` |
+| `library_query` | The user says “the one I downloaded before” or “find xx”. `q` searches titles, descriptions, tags and speech transcripts; you can filter by `type` (`video`, `audio`, `image`, or `page` / `site` for web pages the user saved or cloned with the browser extension), `source` (source site), `days`, `tags` and `category` |
+| `search_cues` | The user remembers something that was **said** (“the clip where she says…”). Returns which items say it and at what time (seconds), newest first. Only items with subtitles are searched; if nothing comes up, the item may not have subtitles yet (`subtitle` makes them) |
+| `get_cues` | You need every line of one item with its times, to find a moment or quote it. Pass `asset_id`; `lang` is optional (the original language by default) |
 | `share_video` | You need to **understand** what a video is about. Returns a Markdown transcript (with timestamps) and several key frame images, so you don't have to watch the video yourself; the prepared files are in `bundle_dir` |
 | `subtitle` | The user wants a subtitle file. It uses the site's own subtitles first, and transcribes locally if there are none |
 | `convert` | Change the format: MP4 / WebM / MOV / ProRes 422 / MP3 / AAC / FLAC / WAV / PNG / JPG / WebP / AVIF |
-| `trim` | Cut out a section. Times can be seconds or `mm:ss`; pass an audio item id or a file path in `replace_audio` to replace the sound |
+| `trim` | Cut out a section (to cut one line found with `search_cues`, take its start and end, about a second wider on each side). Times can be seconds or `mm:ss`; pass an audio item id or a file path in `replace_audio` to replace the sound |
 | `concat` | Join several videos into one, in order. `inputs` is an array of item ids or local paths, at least two |
 | `library_add_tag` | Tag an item so it's easier to find later |
+| `library_categories` | See how the user's library is organized: categories (like folders, each item in at most one), item counts, how many are uncategorized |
+| `library_set_category` | The user asks you to file an item somewhere. Use an existing category name from `library_categories` when one fits; a new name creates a category. Captae's automatic sorting won't move items filed this way |
 | `preset_list` / `preset_run` | One-click workflows the user has saved, such as “Douyin footage” or “Podcast to text”. When the user mentions a preset by name, check it with `preset_list` first |
 
 Most tools accept either an `asset_id` (from what `download` or `library_query` returned) or a local `path`. Prefer `asset_id`.
@@ -27,11 +31,19 @@ The user can turn off AI access in Captae, or turn off individual tools. Tools t
 
 `convert`, `trim` and `subtitle` name their results automatically and put them next to the original file (or in `output_dir`), adding “(2)” when the name is taken. To choose the file name, pass the full path in `output` (the extension must match the result; if you leave it out, it's added for you). If the file in `output` already exists, the call fails with `OUTPUT_EXISTS` and nothing is overwritten.
 
+## Prompts and resources
+
+Captae also offers a few MCP prompts for studying a video: `analyze_shots` (how it is shot), `structure` (its parts, with times), `key_points` (points and word-for-word quotes) and `find_clips` (moments that work as short clips, ready for `trim`). Each takes an `asset_id` or a `url`. They tell you to call `share_video` and `get_cues` first; only describe what the frames and subtitles show.
+Resources: `captae://share/<folder>/context.md` and `transcript.srt` are the materials from recent `share_video` calls; `captae://asset/{asset_id}/cues` is the same as `get_cues`.
+
 ## How to work
 
 - Check before downloading. The video the user means may already be in the library, so try `library_query` first, and only `download` if it isn't there.
 - When you want to know what a video says, use `share_video`. Don't just download it and tell the user “downloaded”.
 - For large downloads, or several at once, pass `wait: false`. Once you have the job id you can reply to the user, and they can follow the progress in the Captae window.
+- When the user only wants part of a video (“just 1:20 to 3:45”), pass `start` and `end` to `download` (seconds or times like `"1:20"`; leave out `end` to go to the end). Web pages download only that part; direct links and m3u8 are downloaded whole and then cut, keeping only the part.
+  By default it cuts at keyframes, so the part may start a little early; pass `precise: true` for a frame-accurate cut (slower). The result has `section` with the `start` and `end` in seconds. A part downloaded this way doesn't count as the whole video: `library_query` still lists it, but don't treat it as the full video.
+  For a video that's already in the library, use `trim` instead of downloading again.
 - Describe paths to the user in plain words, for example “saved to Movies › Captae”, unless they ask for the full path.
 - Don't decide to delete or overwrite files for the user. Captae doesn't offer a delete tool, and in normal mode it never overwrites existing files.
 

@@ -175,7 +175,7 @@ fn exe_in(dir: &Path) -> PathBuf {
     std::iter::once(EXE).chain(alt.iter().copied()).map(|n| dir.join(n)).find(|p| p.is_file()).unwrap_or_else(|| dir.join(EXE))
 }
 
-fn exe_as(dir: &Path, f: Flavor) -> PathBuf {
+pub(crate) fn exe_as(dir: &Path, f: Flavor) -> PathBuf {
     dir.join(f.exe)
 }
 
@@ -1023,13 +1023,11 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn android_selftest_through_launcher() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let lib = dir.path().join("lib");
         std::fs::create_dir_all(&lib).unwrap();
         let launcher = lib.join("libytdlp.so");
-        std::fs::write(&launcher, "#!/bin/sh\nexec /bin/sh \"${CAPTAE_YTDLP:?}\" \"$@\"\n").unwrap();
-        std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::tools::testkit::write_script(&launcher, &"#!/bin/sh\nexec /bin/sh \"${CAPTAE_YTDLP:?}\" \"$@\"\n");
         // 假的 zipapp：--version 报版本；-J 读 file:// 时给出信息，读网址时像连不上网一样失败
         let zipapp = dir.path().join("yt-dlp");
         std::fs::write(

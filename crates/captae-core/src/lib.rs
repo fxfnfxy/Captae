@@ -4,6 +4,8 @@
 //! 本库不链接它们的代码。
 
 pub mod agent;
+pub mod categorize;
+pub mod channels;
 // 只有桌面端用（desktop feature），手机端不编进去，见 Cargo.toml
 #[cfg(feature = "desktop")]
 pub mod api;
@@ -15,11 +17,15 @@ pub mod engine;
 pub mod errors;
 pub mod ffmpeg;
 pub mod i18n;
+pub mod isaac64;
 pub mod library;
+pub mod live_photo;
+pub mod llm;
 pub mod login;
 // 只有桌面端用（desktop feature），手机端不编进去，见 Cargo.toml
 #[cfg(feature = "desktop")]
 pub mod mcp;
+pub mod mcp_prompts;
 pub mod model;
 // 只有桌面端用（desktop feature），手机端不编进去，见 Cargo.toml
 #[cfg(feature = "desktop")]
@@ -31,13 +37,21 @@ pub mod queue;
 pub mod recordings;
 pub mod sample;
 pub mod share;
+// 复刻整站的本机回放服务（axum），只有桌面端用
+#[cfg(feature = "desktop")]
+pub mod site;
 pub mod sniff;
+pub mod subs;
 pub mod subtitle;
 pub mod tasks;
 pub mod tools;
 pub mod updater;
 pub mod util;
+// 插件交来的存网页、复刻整站入库（经插件宿主和本机控制接口），只有桌面端用
+#[cfg(feature = "desktop")]
+pub mod web;
 pub mod webpage;
+pub mod xiaohongshu;
 pub mod whisper_setup;
 
 pub use config::{Paths, Settings};

@@ -256,11 +256,13 @@ pub struct Toolbox {
     pub proxy_url: String,
     /// 外部程序在这个平台上怎么找、能不能跑（默认桌面端）
     pub runner: std::sync::Arc<dyn Runner>,
+    /// 设置里「用显卡加速转换」（ffmpeg.rs 的 `Job::run`）。Default 是关：测试、手机端不碰显卡
+    pub hw_encode: bool,
 }
 
 impl Default for Toolbox {
     fn default() -> Self {
-        Toolbox { sidecar_dir: None, overrides: vec![], data_dir: None, proxy_mode: String::new(), proxy_url: String::new(), runner: std::sync::Arc::new(DesktopRunner) }
+        Toolbox { sidecar_dir: None, overrides: vec![], data_dir: None, proxy_mode: String::new(), proxy_url: String::new(), runner: std::sync::Arc::new(DesktopRunner), hw_encode: false }
     }
 }
 
@@ -293,7 +295,7 @@ impl Toolbox {
                 overrides.push(("ffprobe".into(), dir.join(probe)));
             }
         }
-        Toolbox { sidecar_dir, overrides, data_dir, proxy_mode: s.proxy_mode.clone(), proxy_url: s.proxy_url.clone(), ..Default::default() }
+        Toolbox { sidecar_dir, overrides, data_dir, proxy_mode: s.proxy_mode.clone(), proxy_url: s.proxy_url.clone(), hw_encode: s.hw_encode, ..Default::default() }
     }
 
     fn override_of(&self, key: &str) -> Option<PathBuf> {
@@ -315,11 +317,22 @@ impl Toolbox {
         crate::updater::active_engine_as(self.data_dir.as_deref()?, crate::updater::flavor_of(self.runner.kind()))
     }
 
+    /// 桌面端用不用自动更新装的那份：有，而且不比安装包自带的旧。
+    /// Captae 更新带来了更新的 yt-dlp、而 yt-dlp 的自动更新关着（或者还没来得及查）时，用安装包自带的
+    fn managed_ytdlp_in_use(&self) -> Option<PathBuf> {
+        let (v, p) = self.managed_ytdlp()?;
+        let bundled = self.bundled_ytdlp().as_deref().and_then(bundled_ytdlp_version);
+        match bundled {
+            Some(b) if crate::updater::newer(&b, &v) => None,
+            _ => Some(p),
+        }
+    }
+
     /// yt-dlp 从哪来：custom / managed / bundled / system
     pub fn ytdlp_source(&self) -> &'static str {
         if self.override_of("yt-dlp").is_some() {
             "custom"
-        } else if self.managed_ytdlp().is_some() {
+        } else if self.managed_ytdlp_in_use().is_some() {
             "managed"
         } else if self.bundled_ytdlp().is_some() {
             "bundled"
@@ -348,7 +361,7 @@ impl Toolbox {
             return Ok(p);
         }
         if t == Tool::YtDlp {
-            if let Some((_, p)) = self.managed_ytdlp() {
+            if let Some(p) = self.managed_ytdlp_in_use() {
                 return Ok(p);
             }
             if let Some(p) = self.bundled_ytdlp() {
@@ -452,9 +465,6 @@ impl Toolbox {
                         c.arg(format!("--ca-certificate={}", ca.display()));
                     }
                 }
-                if let Some(m) = aria2_modules(Path::new(c.as_std().get_program())) {
-                    c.env("OPENSSL_MODULES", m);
-                }
             }
             Tool::Ffmpeg | Tool::Ffprobe => crate::net::apply_env(&mut c, &self.proxy()),
             // 语音识别脚本打印的字幕里有各种语言的字（Windows 上按 ANSI 代码页写会出错）
@@ -534,6 +544,13 @@ impl Toolbox {
 /// - Linux：.deb 的程序在 `/usr/bin/`、资源在 `/usr/lib/<productName>/`，AppImage 里也是 `usr/bin` 和 `usr/lib/<productName>`；
 ///   官方 `yt-dlp_linux.zip` 解开是 yt-dlp_linux 加 `_internal/`
 /// - 最后：可执行文件旁边的单文件版 yt-dlp（开发时、只放了单文件版的打包）
+/// 安装包自带的 yt-dlp 是哪一版：打包时写在它旁边的 `version.txt`（fetch-sidecars 三个脚本），不用运行它
+pub fn bundled_ytdlp_version(exe: &Path) -> Option<String> {
+    let v = std::fs::read_to_string(exe.parent()?.join("version.txt")).ok()?;
+    let v = v.trim();
+    crate::updater::valid_version(v).then(|| v.to_string())
+}
+
 fn bundled_ytdlp_candidates(dir: &Path) -> Vec<PathBuf> {
     let mut v = vec![];
     if cfg!(target_os = "macos") {
@@ -644,8 +661,9 @@ pub fn no_window(_: &mut Command) {}
 /// 「certificate verify failed」（2026-11-23 实测，直连也一样）。告诉它用 macOS 自带的根证书包 /etc/ssl/cert.pem，
 /// 不关掉校验。yt-dlp 也设：它在 `--download-sections`、部分直播流时会调用 ffmpeg 读网址（它自己用 certifi，不受影响），
 /// 交给 aria2c 下载时 aria2c 也继承这个设置。
-/// aria2c 也设：附带的 aria2c 从 Homebrew 拷来，用 OpenSSL 校验证书，默认读打包那台电脑上 Homebrew 的 cert.pem，
-/// 没装 Homebrew 的 Mac 上所有 https 直链都「unable to get local issuer certificate」（2026-11-24 挡住 Homebrew 目录实测）。
+/// aria2c 也设：附带的 aria2c 静态链了 OpenSSL，编译时写的证书目录就是 /etc/ssl（scripts/fetch-sidecars.sh），这里再明确指一次；
+/// 以前附带的是 Homebrew 版，默认读打包那台电脑上 Homebrew 的 cert.pem，没装 Homebrew 的 Mac 上所有 https 直链都
+/// 「unable to get local issuer certificate」（2026-11-24 挡住 Homebrew 目录实测）。设置里指定的 Homebrew 版 aria2c 也一样改用系统的。
 ///
 /// Linux：附带的 ffmpeg（BtbN 的静态构建）静态链了 OpenSSL，默认读 /etc/ssl/cert.pem，Debian / Ubuntu 上没有这个文件
 /// （它们的证书包在 /etc/ssl/certs/ca-certificates.crt），静态编译的 aria2c 也一样；按发行版的惯例找系统证书包，找到哪个用哪个。
@@ -685,17 +703,6 @@ fn ca_candidates() -> &'static [&'static str] {
     } else {
         &[]
     }
-}
-
-/// 安装包附带的 aria2c 要用的 OpenSSL 模块目录（Contents/Resources/aria2-libs/ossl-modules），不是安装包里那个 aria2c 时是 None。
-/// aria2c 是从 Homebrew 拷来的，它带的 libcrypto 把模块目录写死成打包那台电脑上的 /opt/homebrew/Cellar/openssl@3/<版本>/lib/ossl-modules；
-/// aria2 1.37 一启动就加载其中的 legacy 模块，加载不了直接退出（「OSSL_PROVIDER_load 'legacy' failed」）。
-/// 别人的 Mac 上没有那个目录；Developer ID 签名的包开着库校验，也不许加载别人签的模块。所以模块随包带着（scripts/fetch-sidecars.sh），
-/// 启动 aria2c 时用 OPENSSL_MODULES 指过去（yt-dlp 把下载交给 aria2c 时也一样，aria2c 继承 yt-dlp 的环境变量）。
-/// 设置里指定的、Homebrew 自己的 aria2c 旁边没有这个目录，不管
-pub fn aria2_modules(aria2: &Path) -> Option<PathBuf> {
-    let d = aria2.parent()?.join("../Resources/aria2-libs/ossl-modules");
-    d.join("legacy.dylib").is_file().then_some(d)
 }
 
 /// 子进程启动不了（文件没有、没有执行权限、CPU 架构不对）→ 组件问题。
@@ -805,9 +812,18 @@ pub async fn output(c: &mut Command) -> std::io::Result<std::process::Output> {
     spawn(c)?.output().await
 }
 
+/// 进程正在退出：`kill_all` 开始结束附带程序以后为真。下载队列据此不把被结束的 aria2c、yt-dlp 当成下载出错（queue.rs 的 `start`）
+static QUITTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn quitting() -> bool {
+    QUITTING.load(std::sync::atomic::Ordering::SeqCst)
+}
+
 /// 结束所有还在跑的外部工具和它们的子孙（进程要退出时调用），再删掉它们没写完的输出文件（转换、剪辑到一半的，见 `tasks::Partial`）。
-/// 下载的断点续传文件、录直播录到的部分不在里面（下次打开接着下、整理好）
+/// 下载的断点续传文件、录直播录到的部分不在里面（下次打开接着下、整理好）。
+/// 调了它就算开始退出（`quitting`）：之后被结束的下载不记成失败
 pub fn kill_all() {
+    QUITTING.store(true, std::sync::atomic::Ordering::SeqCst);
     let pids: Vec<u32> = LIVE.lock().unwrap().iter().copied().collect();
     for p in pids {
         kill_tree(p);
@@ -1294,45 +1310,23 @@ mod tests {
         assert!(out.contains("--encoding utf-8"), "{out}");
     }
 
-    /// 安装包里的 aria2c 启动时带上 OPENSSL_MODULES（指向随包带的 OpenSSL 模块）；别的 aria2c 不带。
+    /// 安装包里的 aria2c 启动时用 macOS 自带的根证书包（和 ffmpeg 一样）。
     /// 只看命令上设了什么，不运行它（运行的话结果会受跑测试的这个进程自己的环境变量影响）
     #[test]
-    fn bundled_aria2_gets_openssl_modules() {
+    fn bundled_aria2_uses_system_ca_bundle() {
+        if !cfg!(target_os = "macos") || std::env::var_os("SSL_CERT_FILE").is_some() || !Path::new("/etc/ssl/cert.pem").is_file() {
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
-        // 和安装包一样的布局：Contents/MacOS/aria2c、Contents/Resources/aria2-libs/ossl-modules/legacy.dylib
+        // 和安装包一样的布局：Contents/MacOS/aria2c
         let macos = dir.path().join("Contents/MacOS");
-        let modules = dir.path().join("Contents/Resources/aria2-libs/ossl-modules");
         std::fs::create_dir_all(&macos).unwrap();
-        std::fs::create_dir_all(&modules).unwrap();
-        let aria2 = macos.join(exe_name("aria2c"));
-        std::fs::write(&aria2, b"").unwrap();
+        std::fs::write(macos.join(exe_name("aria2c")), b"").unwrap();
         // 不用代理：免得测试去读这台电脑的系统代理设置
         let tb = Toolbox { sidecar_dir: Some(macos.clone()), proxy_mode: "off".into(), ..Default::default() };
-        // 命令上设的 OPENSSL_MODULES（没设就是 None）
-        let modules_of = |c: &Command| {
-            c.as_std().get_envs().find(|(k, _)| *k == OsStr::new("OPENSSL_MODULES")).and_then(|(_, v)| v.map(PathBuf::from))
-        };
-        let same = |a: &Path, b: &Path| a.canonicalize().unwrap() == b.canonicalize().unwrap();
-
-        // 模块不在：不带
-        assert!(modules_of(&tb.command(Tool::Aria2).unwrap()).is_none());
-        assert!(aria2_modules(&aria2).is_none());
-        // 模块在：带上，指的就是那个目录
-        std::fs::write(modules.join("legacy.dylib"), b"").unwrap();
-        let got = modules_of(&tb.command(Tool::Aria2).unwrap()).expect("应该带上 OPENSSL_MODULES");
-        assert!(same(&got, &modules), "{}", got.display());
-        assert!(same(&aria2_modules(&aria2).unwrap(), &modules));
-        // 根证书：和 ffmpeg 一样用 macOS 自带的（附带的 aria2c 默认读 Homebrew 的 cert.pem）
-        if cfg!(target_os = "macos") && std::env::var_os("SSL_CERT_FILE").is_none() && Path::new("/etc/ssl/cert.pem").is_file() {
-            let c = tb.command(Tool::Aria2).unwrap();
-            let ca = c.as_std().get_envs().find(|(k, _)| *k == OsStr::new("SSL_CERT_FILE")).and_then(|(_, v)| v);
-            assert_eq!(ca, Some(OsStr::new("/etc/ssl/cert.pem")));
-        }
-        // 别的工具不带模块目录
-        std::fs::write(macos.join(exe_name("ffmpeg")), b"").unwrap();
-        assert!(modules_of(&tb.command(Tool::Ffmpeg).unwrap()).is_none());
-        // Homebrew 那种布局（旁边没有 Resources/aria2-libs）：不带
-        assert!(aria2_modules(Path::new("/opt/homebrew/bin/aria2c")).is_none());
+        let c = tb.command(Tool::Aria2).unwrap();
+        let ca = c.as_std().get_envs().find(|(k, _)| *k == OsStr::new("SSL_CERT_FILE")).and_then(|(_, v)| v);
+        assert_eq!(ca, Some(OsStr::new("/etc/ssl/cert.pem")));
     }
 
     /// 超时以后，脚本自己起的子进程（相当于 yt-dlp 起的 ffmpeg）也要结束（第三阶段 FIXES 第 15 项）
@@ -1502,6 +1496,37 @@ mod tests {
         assert_eq!(probe("/x/fake.cmd"), Path::new("/x").join(exe_name("ffprobe")));
     }
 
+    /// 自动更新装的 yt-dlp 比安装包自带的旧（Captae 更新带来了更新的 yt-dlp、yt-dlp 的自动更新关着）时用自带的
+    #[test]
+    fn newer_bundled_ytdlp_wins() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let bundled = bundled_ytdlp_candidates(&bin).remove(0);
+        std::fs::create_dir_all(bundled.parent().unwrap()).unwrap();
+        std::fs::write(&bundled, b"").unwrap();
+        let tb = Toolbox { sidecar_dir: Some(bin.clone()), data_dir: Some(data.path().to_path_buf()), ..Default::default() };
+        // 自动更新装了 2026.11.23
+        let f = crate::updater::flavor_of(tb.runner.kind());
+        let managed = crate::updater::exe_as(&crate::updater::engine_dir(data.path()).join("2026.11.23"), f);
+        std::fs::create_dir_all(managed.parent().unwrap()).unwrap();
+        std::fs::write(&managed, b"").unwrap();
+        std::fs::write(crate::updater::engine_dir(data.path()).join("state.json"), br#"{"active":"2026.11.23"}"#).unwrap();
+        // 自带的没写版本（老的安装包）：照旧用自动更新装的
+        assert_eq!((tb.path(Tool::YtDlp).unwrap(), tb.ytdlp_source()), (managed.clone(), "managed"));
+        // 自带的更旧：还是自动更新装的
+        std::fs::write(bundled.parent().unwrap().join("version.txt"), "2026.10.26\n").unwrap();
+        assert_eq!(bundled_ytdlp_version(&bundled).as_deref(), Some("2026.10.26"));
+        assert_eq!(tb.ytdlp_source(), "managed");
+        // 自带的更新：用自带的
+        std::fs::write(bundled.parent().unwrap().join("version.txt"), "2026.12.24\n").unwrap();
+        assert_eq!((tb.path(Tool::YtDlp).unwrap(), tb.ytdlp_source()), (bundled.clone(), "bundled"));
+        // 版本号乱写的不认
+        std::fs::write(bundled.parent().unwrap().join("version.txt"), "../x").unwrap();
+        assert_eq!(bundled_ytdlp_version(&bundled), None);
+    }
+
     #[test]
     fn bundled_ytdlp_layout() {
         let dir = tempfile::tempdir().unwrap();
@@ -1593,14 +1618,26 @@ pub(crate) mod testkit {
             cmd
         } else {
             let p = dir.join(name);
-            std::fs::write(&p, format!("#!/bin/sh\n{sh}\n")).unwrap();
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
-            }
+            write_script(&p, &format!("#!/bin/sh\n{sh}\n"));
             p
         }
+    }
+
+    /// 写一个能直接运行的脚本（权限 755）。在子进程里写，这个测试进程里不留这个文件的写入句柄：
+    /// 测试是多线程一起跑的，别的测试线程正好在起子进程时，会把写入句柄带进它的子进程（到 exec 之前那一小段），
+    /// 这时运行这个脚本，Linux 会报 Text file busy（ETXTBSY），测试偶发失败（2026-11-28 在 Ubuntu 22.04 上碰到过）
+    pub fn write_script(p: &Path, body: &str) {
+        use std::io::Write;
+        let mut c = std::process::Command::new("sh")
+            .arg("-c")
+            .arg("cat > \"$1\" && chmod 755 \"$1\"")
+            .arg("sh")
+            .arg(p)
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        c.stdin.take().unwrap().write_all(body.as_bytes()).unwrap();
+        assert!(c.wait().unwrap().success(), "写不了脚本 {}", p.display());
     }
 
     fn ps_quote(p: &Path) -> String {

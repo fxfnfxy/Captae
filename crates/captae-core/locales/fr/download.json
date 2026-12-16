@@ -12,7 +12,6 @@
   "芒果TV": "Mango TV",
   "网易云音乐": "NetEase Cloud Music",
   "喜马拉雅": "Ximalaya",
-  "微信视频号暂不支持": "WeChat Channels n’est pas encore pris en charge",
   "这是图片帖，用浏览器插件在网页里下图片": "C’est une publication d’images. Téléchargez les images depuis la page web avec l’extension de navigateur",
   "这是图片帖": "C’est une publication d’images",
   "这是电台的直播流，会一直播下去": "C’est un flux radio en direct, qui diffuse en continu",
@@ -361,5 +360,73 @@
   "读不了 {browser} 里的登录状态：系统的密钥环（GNOME Keyring / KWallet）里取不到解密用的密钥。确认密钥环已经解锁，或者在 Captae 里登录这个网站": "Impossible de lire la connexion enregistrée dans {browser} : la clé de déchiffrement est introuvable dans le trousseau de clés du système (GNOME Keyring / KWallet). Vérifiez que le trousseau est déverrouillé, ou connectez-vous à ce site dans Captae",
   "没找到 {browser} 的登录信息：{browser} 没装，或者装在了 yt-dlp 找不到的地方（Flatpak、Snap 版）": "Données de connexion de {browser} introuvables : {browser} n’est pas installé, ou il est installé à un endroit où yt-dlp ne le trouve pas (version Flatpak ou Snap)",
   "{reason}。这次先不带它的登录状态再读一次": "{reason}. Nouvel essai, cette fois sans la connexion de ce navigateur",
-  "抖音网页这次没给出视频信息，重新打开再试一次": "La page Douyin n’a pas fourni les infos de la vidéo cette fois. Nouvelle ouverture"
+  "抖音网页这次没给出视频信息，重新打开再试一次": "La page Douyin n’a pas fourni les infos de la vidéo cette fois. Nouvelle ouverture",
+  "重新打开 Captae 装更新：先停下，新版打开后接着下": "Mis en pause pour relancer Captae et le mettre à jour. Le téléchargement reprendra à l’ouverture de la nouvelle version",
+  "开始时间不对": "L’heure de début n’est pas valide",
+  "从头下到尾就是整个视频，不用选一段": "Du début à la fin, c’est la vidéo entière : inutile de choisir une partie",
+  "{start}–结尾": "{start}–fin",
+  "录直播不能只下一段，录完以后可以在素材库里剪": "Impossible d’enregistrer seulement une partie d’un direct ; vous pourrez le rogner dans la Bibliothèque après l’enregistrement",
+  "只下 {range}": "Seulement {range}",
+  "开始时间 {start} 超过了视频的长度 {dur}": "Le début ({start}) dépasse la durée de la vidéo ({dur})",
+  "这是图片，没有时间段可选，整个下载": "C’est une image, il n’y a pas de partie à choisir : téléchargement complet",
+  "只下 {range} 这一段": "Seule la partie {range} est téléchargée",
+  "这个文件不知道有多长，没法截一段，整个保存": "Durée du fichier inconnue, impossible de le rogner : il est enregistré en entier",
+  "下载完了整个文件，正在截出 {range} 这一段": "Fichier téléchargé en entier, rognage de {range} en cours",
+  "结束时间超过了视频的长度，就是整个视频，整个下载": "La fin dépasse la durée de la vidéo : c'est la vidéo entière, elle est téléchargée en entier",
+  "截不出 {range} 这一段（{err}），整个保存": "Impossible de découper {range} ({err}) : le fichier est enregistré en entier",
+  "这段文字里有{n}个链接，一次给一个": {
+    "one": "Ce texte contient {n} lien. Donnez-les un par un",
+    "other": "Ce texte contient {n} liens. Donnez-les un par un"
+  },
+  "{site} 的 {n} 张图": {
+    "one": "{n} image de {site}",
+    "other": "{n} images de {site}"
+  },
+  "这是图集，一共 {n} 张，其中 {live} 张是实况": {
+    "one": "C’est une publication d’images avec {n} image. Live Photos : {live}",
+    "other": "C’est une publication d’images avec {n} images. Live Photos : {live}"
+  },
+  "这是图集，一共 {n} 张": {
+    "one": "C’est une publication d’images avec {n} image",
+    "other": "C’est une publication d’images avec {n} images"
+  },
+  "这条帖子现在读出来不是图集了，重新粘一次链接试试": "Cette publication n’est plus reconnue comme une publication d’images. Essayez de recoller le lien",
+  "重新下没下成的 {n} 张": {
+    "one": "Nouveau téléchargement de {n} image manquante",
+    "other": "Nouveau téléchargement de {n} images manquantes"
+  },
+  "这条帖子的图一张都没下成，过一会儿再试": "Aucune image de cette publication n’a été téléchargée. Réessayez dans un moment",
+  "{n} 张没下成，可以点「重试」只下这几张": {
+    "one": "{n} image n’a pas été téléchargée. Cliquez sur Réessayer pour la télécharger seule",
+    "other": "{n} images n’ont pas été téléchargées. Cliquez sur Réessayer pour ne télécharger qu’elles"
+  },
+  "这是图集，没有视频，用不着试看片段": "C’est une publication d’images sans vidéo, il n’y a rien à prévisualiser",
+  "图集 · {n} 张": {
+    "one": "Publication d’images · {n} image",
+    "other": "Publication d’images · {n} images"
+  },
+  "这是图集，预设里下载之后的步骤不做": "C’est une publication d’images : les étapes du préréglage après le téléchargement sont ignorées",
+  "小红书说这条笔记暂时看不了：可能已经删了，或者链接不完整，用 App 里「分享」复制的完整链接试试": "RedNote indique que cette note est indisponible pour le moment. Elle a peut-être été supprimée, ou le lien est incomplet. Essayez le lien complet copié depuis Partager dans l’app",
+  "元宝的解析方式变了，暂时下不了微信视频号": "Yuanbao a changé sa façon de lire ces liens : WeChat Channels n’est pas téléchargeable pour l’instant",
+  "下载微信视频号要先在 Captae 里登录腾讯元宝": "Pour télécharger depuis WeChat Channels, connectez-vous d’abord à Tencent Yuanbao dans Captae",
+  "视频号说：{reason}": "WeChat Channels indique : {reason}",
+  "微信视频号的视频": "Vidéo WeChat Channels",
+  "视频号解析得慢一点（元宝账号有被封的先例），等 {n} 秒": "Lecture lente de Channels (des comptes Yuanbao ont déjà été bloqués) : attente de {n} s",
+  "微信视频号只认分享出来的链接（weixin.qq.com/sph/…），在微信里点「分享」复制链接": "WeChat Channels ne fonctionne qu’avec les liens de partage (weixin.qq.com/sph/…). Utilisez Partager dans WeChat pour en copier un",
+  "下载微信视频号之前，先在 Captae 的下载页里粘一次视频号链接，看完说明": "Avant de télécharger depuis WeChat Channels, collez une fois un lien Channels dans la page Téléchargements de Captae et lisez l’avertissement",
+  "用你登录的腾讯元宝解析到了预览档（{spec}），下完在这台电脑上解开": "Version d’aperçu ({spec}) obtenue via votre connexion Tencent Yuanbao. Elle est déchiffrée sur cet ordinateur après le téléchargement",
+  "解开了视频号的加密": "Vidéo Channels déchiffrée",
+  "视频号的视频解开以后不是视频，可能是加密的做法变了，暂时下不了": "La vidéo Channels n’est pas une vidéo après déchiffrement. Le chiffrement a peut-être changé : téléchargement impossible pour l’instant",
+  "微信视频号不能先试看一段，直接下载": "WeChat Channels ne peut pas être prévisualisé. Téléchargez directement",
+  "元宝说：{reason}": "Yuanbao indique : {reason}",
+  "前面还有一条视频号在解析，等它好了再解析这条": "Un autre lien Channels est en cours de lecture. Celui-ci suit",
+  "微信视频号照原样存成 MP4：不转格式、不只下一段，预设里下载之后的步骤也不做": "Les vidéos WeChat Channels sont enregistrées telles quelles en MP4 : pas de conversion, pas de téléchargement partiel, ni les étapes du préréglage après le téléchargement",
+  "用你登录的腾讯元宝解析到了视频，下完在这台电脑上解开": "Vidéo obtenue via votre connexion Tencent Yuanbao. Elle est déchiffrée sur cet ordinateur après le téléchargement",
+  "视频号的视频地址过期了，点「重试」会重新解析": "Le lien de la vidéo Channels a expiré. Cliquez sur Réessayer pour le relire",
+  "这是视频号直播，下不了": "C’est un direct Channels, impossible de le télécharger",
+  "这条视频号是图文，现在只能下视频": "Cette publication Channels contient des images et du texte. Seules les vidéos sont téléchargeables pour l’instant",
+  "{title} · 实况": "{title} · Live Photo",
+  "用你登录的腾讯元宝解析到了视频（{spec}）": "Vidéo ({spec}) obtenue via votre connexion Tencent Yuanbao",
+  "用你登录的腾讯元宝解析到了视频": "Vidéo obtenue via votre connexion Tencent Yuanbao",
+  "保存位置里已经有这个文件（之前下过），没有重新下载，直接用它": "Ce fichier est déjà dans le dossier d’enregistrement (téléchargé auparavant) ; il n’a pas été retéléchargé"
 }

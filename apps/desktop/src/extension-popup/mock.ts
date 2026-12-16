@@ -97,6 +97,10 @@ export function createMock(q: URLSearchParams) {
   const answer = async (m: Msg): Promise<unknown> => {
     await new Promise((r) => setTimeout(r, 40));
     switch (m.t) {
+      // 演示里装着 magpie（「存下」菜单多一项「用 AI 复刻成可改的工程…」）；&nomagpie 时没装
+      case "magpie":
+        if (q.has("nomagpie")) throw Object.assign(new Error("magpie not found"), { code: "MAGPIE_MISSING" });
+        return { url: "http://127.0.0.1:3425" };
       case "state":
         return { conn, reason: conn === "broken" ? q.get("reason") || "exited" : undefined, items, dl, qual: {}, settings, login, page } satisfies State;
       case "login":
@@ -155,6 +159,11 @@ export function createMock(q: URLSearchParams) {
       case "settings":
         Object.assign(settings, m.patch);
         return settings;
+      // 「在浏览器里登录」的过渡页（login.html）：&login=gone 这一次已经结束；&login=fail 连不上；默认一直停在「正在打开登录页」（演示里不跳走）
+      case "login-begin":
+        if (q.get("login") === "gone") throw err("LOGIN_GONE");
+        if (q.get("login") === "fail") throw Object.assign(new Error("Captae 没有回应"), { code: "TIMEOUT" });
+        return new Promise(() => undefined);
       default:
         throw new Error("演示后台不认识 " + m.t);
     }

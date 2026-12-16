@@ -14,7 +14,8 @@
 #    没有证书时照旧只做本地签名（Tauri 签的 adhoc），不公证：下载的人第一次打开要到「系统设置 › 隐私与安全性」里点「仍要打开」。
 #
 # 用法：scripts/build-release.sh
-# 需要：Rust、Node（apps/desktop 里 npm ci 过）、tauri-cli、Python 3.11 以上（dmgbuild 要求；用 PYTHON=<路径> 指定别的）。
+# 需要：Rust、Node（apps/desktop 里 npm ci 过）、tauri-cli、Python 3.11 以上（dmgbuild 要求；用 PYTHON=<路径> 指定别的）、
+#       pkg-config（fetch-sidecars.sh 从源码编 aria2 时用，brew install pkg-config）。
 # 签名和公证（都不设时自动找）：
 #   CAPTAE_SIGN_IDENTITY   证书名，不设就用钥匙串里第一个「Developer ID Application: …」；设成 - 就只做本地签名、不公证
 #   公证用 App Store Connect API 密钥：
@@ -55,6 +56,10 @@ CARGO_ENCODED_RUSTFLAGS="$(IFS=$'\x1f'; echo "${rust_flags[*]}")"
 export CARGO_ENCODED_RUSTFLAGS
 export CFLAGS="${CFLAGS:-} ${c_flags[*]}"
 export CXXFLAGS="${CXXFLAGS:-} ${c_flags[*]}"
+# Rust 和 cc 编的 C 代码（SQLite、ring 这些）都按 macOS 12.0 编，和 Info.plist 写的最低系统（tauri.conf.json 的 bundle.macOS.minimumSystemVersion）、
+# fetch-sidecars.sh 的 MACOS_MIN 一样。不设的话 cc 用这台电脑上 Xcode SDK 的版本（现在是 27.2），哪天某个 C 库用上新系统才有的函数，
+# 老一点的 Mac 上就会像 issue #3 的 aria2c 一样启动不了（2026-11-29 比较过：按 SDK 编和按 11.0 编的命令行引用的系统符号一样，0.3.0 还没碰上）
+export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-12.0}"
 
 # ---------- 签名和公证用哪张证书、什么凭据（先定下来，免得编译了半天才发现不对） ----------
 # shellcheck disable=SC1091
@@ -173,6 +178,34 @@ if [[ "$identity" != "-" ]]; then
   fi
 fi
 
+# ---------- 应用内更新用的包（docs/DESIGN.md 第 15 节） ----------
+# 已经重签、公证、钉好的 app 原样打成 tar.gz（Tauri 打包时自己生成的那份在重签之前，不能用），用 keys/updater.key 签名。
+# Captae 的更新插件用 Rust 的 tar 包解开：符号链接（yt-dlp 的 Python.framework）照原样还原，硬链接解不开，所以先查有没有硬链接。
+# COPYFILE_DISABLE、--no-mac-metadata：不打进 ._ 文件和扩展属性（签名、公证结果都在 app 里面的普通文件里，不靠扩展属性）。
+# 没有更新签名私钥（别人从源码打包）时跳过这一步，照样能打出 dmg。
+updater_dir="$ROOT/target/release/bundle/updater"
+tgz="$updater_dir/Captae_${ver}_${arch}.app.tar.gz"
+if [[ -f "${CAPTAE_UPDATER_KEY:-$ROOT/keys/updater.key}" ]]; then
+  if [[ -n "$(find "$app" -type f -links +1 -print -quit)" ]]; then
+    echo "Captae.app 里有硬链接，更新插件解不开：" >&2
+    find "$app" -type f -links +1 >&2
+    exit 1
+  fi
+  mkdir -p "$updater_dir"
+  rm -f "$tgz" "$tgz.sig"
+  (cd "$(dirname "$app")" && COPYFILE_DISABLE=1 tar --no-mac-metadata -czf "$tgz" "$(basename "$app")")
+  "$ROOT/scripts/sign-update.sh" "$tgz" "$ver"
+  echo "更新包：${tgz}（$(du -h "$tgz" | cut -f1)）"
+else
+  echo "没有更新签名私钥（keys/updater.key），不打应用内更新用的包"
+fi
+
 echo
 echo "打好了：$dmg"
-"$ROOT/scripts/check-bundle.sh" "$dmg"
+# 两项检查都跑完再看结果（一项没过也要看到另一项的结果）
+rc=0
+"$ROOT/scripts/check-bundle.sh" "$dmg" || rc=1
+if [[ -f "$tgz" ]]; then
+  "$ROOT/scripts/check-update-package.sh" "$tgz" "$ver" || rc=1
+fi
+exit $rc

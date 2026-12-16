@@ -1,6 +1,6 @@
 # Captae 交接文档
 
-2026-11-24 第三轮交接（含收尾修补和最后一轮，版本 0.2.0），2026-11-26 补了公开发布前的改动。下面是真实状态：做了什么、怎么构建和测试、测到什么程度、还有什么没做。
+2026-11-24 第三轮交接（含收尾修补和最后一轮，版本 0.2.0），2026-11-26 补了公开发布前的改动。2026-11-28 发了 0.3.0、2026-11-30 发了 0.4.0、2026-12-03 发了 0.5.0（见下面「公开发布」「0.4.0 发版前的测试和修复」「0.5.0 发版前的测试和修复」）。下面是真实状态：做了什么、怎么构建和测试、测到什么程度、还有什么没做。
 设计和架构看 `docs/DESIGN.md`，界面规范看 `docs/design/README.md`，动效看 `docs/MOTION.md`，多语言看 `docs/I18N.md`，许可证看 `docs/LICENSING.md` 和 `THIRD_PARTY_NOTICES.md`。
 
 ## 现在是什么
@@ -72,6 +72,229 @@ macOS、Windows、Linux 上的开源下载器（AGPL-3.0-or-later），四块共
 - 主目录新加的 `crates/captae-core/src/engine/remux.rs` 有三个测试把结果和本机 ffmpeg 精确比对（起点差 0.2 毫秒也算不过）：
   Mac 上的 ffmpeg 8.0 能过，Linux 容器里的 ffmpeg 4.4、9.0 和 GitHub 的 macOS 机器上各有不过的；2026-11-26 `ts_h264_aac` 改成起点允许差 2 毫秒（CI 上差 0.22 毫秒），另外两个照旧，在别的 ffmpeg 版本上不过时照这样改。
 
+## 存网页、复刻整站、用 AI 复刻（2026-11-28，分支 `page-capture`）
+
+起因：用户看了 open-design（nexu-io/open-design）的网页剪藏插件和 web-clone 技能，要 Captae 的插件也能把网页存下来、把整个网站复刻下来，
+复刻不好的时候经本机的 magpie 调模型重写。三块都参考了它们的思路，代码没有复制。计划和过程记录在维护者本机 `work/page-capture/`（`PLAN.md`、测试脚本、`out/` 里的截图和结果）。
+
+- **存网页**：右键「把这个网页存下来」、工具栏面板「这个网页」卡片右边「存下 › 存成网页」。整个网页定格成一个 .html（样式、图片、字体、视频和 canvas 当时的画面都在文件里，
+  网页自己的脚本全部去掉），断网用哪个浏览器都能打开。Captae 开着就放进素材库（新的素材种类 `page`，文件在「文稿 › Captae」），没开就存到浏览器的下载文件夹。
+  代码 `extension/lib/snapshot.js`、`content.js` 的 `savePage`、`crates/captae-core/src/web.rs`。
+- **复刻整站**：右键「复刻整站…」、面板「存下 › 复刻整站…」（要 Captae 开着）。开一个录制窗口，用 Chrome 的调试接口把打开网页时的每个请求原样录下来（可以连同链接到的同站网页，最多 30 页），
+  放进素材库（新的素材种类 `site`，一个文件夹）；打开时 Captae 在本机起回放服务，Service Worker 按录下的回答，原网站的脚本照样运行、断网也行。
+  代码 `extension/lib/clone.js`、`crates/captae-core/src/site.rs`。插件 manifest 加了 `debugger` 权限，录的时候浏览器顶上有「正在调试」的横条。
+- **用 AI 复刻成可改的工程**：插件页 `popup/ai.html`（源码 `apps/desktop/src/extension-popup/ai/`），只在找得到本机 magpie 时出现。选复刻过的网站、哪一页、magpie 里的模型，
+  模型照录下的整页截图和网页大纲（`extension/lib/outline.js`）写 `index.html` + `styles.css`，写进复刻文件夹的 `project/`，截图和原网页对照，差得多就再改，最多 3 轮。
+  用的是 magpie 里配的模型额度。素材库里有工程的整站可以预览、在访达中显示。
+- 素材库顶栏多一个「网页」分段（`page` 和 `site` 一起，查询时 `kind: web`）；AI 助手的 `library_query` 也认 `page`、`site`、`web`。做法见 DESIGN 第 8 节「存网页」「复刻整站」「用 AI 复刻」。
+- 测试：
+  - 存网页：本机测试网页 20 多种情况全对；apple.com、anthropic.com、openai.com、aside.com、hark.com、ambi.ai、reddit.com 各存一次、断网打开和原网页对照，第一屏一样，没有页面报错，文件 2–16 MB。
+  - 复刻整站：本机测试网站 21 项全过（接口数据、POST、跨域脚本和图片、懒加载、跳转、三页互相链接、没录的页、统计地址被挡）；anthropic.com、aside.com、ambi.ai、hark.com、apple.com
+    录下来断网回放，网站自己的脚本都在运行，没有页面报错，回放的页没有请求漏到网上。openai.com 在无界面的测试浏览器里第二次访问一律给人机验证页，没能录成（见下面「要真人做的」）。
+  - 用 AI 复刻：本机测试网站一轮就和原网页对上（差 0%）；aside.com 见 `work/page-capture/out/ai-*.json`。用的是 magpie 里的 `claude/claude-sonnet-5-5`。
+  - 都是用测试版（标识 `app.captae.dev.page`、测试数据目录、窗口藏着）走的插件 → 宿主 → 桌面端 → 素材库，没有碰正在用的 Captae 和浏览器。
+    `cargo test`、Windows 交叉编译检查、`tsc`、`i18n.py check --strict`、素材库演示构建的 47 + 11 项检查都通过。
+- 要真人在真浏览器里做的：碰到 Cloudflare 人机验证的网站（openai.com）复刻一次，在录制窗口里完成验证，看它接着录下来；在自己的 Chrome 里装插件把三个功能走一遍
+  （录制窗口、「正在调试」横条、AI 复刻截图时会闪一下的小窗口）。
+- 已知做不到：存网页存不下还没滚到的、无限滚动的下半截和关着的 Shadow DOM；复刻整站回放不了 WebSocket、别的网站的 iframe（挡掉）、依赖当前时间或登录后实时数据的内容、
+  没录到的交互、录完关窗时还没下完的请求（视频边放边读的、机器很忙时一次几百个并发请求里最后几个）和超过 50 MB 的视频；AI 复刻只做一页、只出静态 HTML / CSS，WebGL、视频只能放封面或色块。
+- 发版前审查修的（2026-11-28，分支 `t3/fix-page-capture`，做法都写进了 DESIGN 第 3、8 节）：
+  - 宿主读到坏消息（半个 emoji 写成的 `\ud83d` 转义、超过 8 MB）不再整个退出：回一条错误、接着读下一条；插件交出去的字符串先 `toWellFormed`、按码点截；旧版录的清单照样打得开。
+  - 复刻整站收尾没成（录的时候 Captae 退出、更新重启了）不删录到的：卡片「还没放进素材库」，「打开 Captae 并放进素材库」重交、「不要了」才删，没人管的一天后由宿主删。
+    放进素材库改成桌面端先回话、后台挪文件、插件每秒再问（同一个会话问几次都回同一个编号），保存位置在另一块盘上、要复制很久也不会被 120 秒超时判成失败。
+    存网页交给 Captae 没成、改存下载文件夹时删暂存；取消以后才到的块不再把暂存建回来。
+  - 插件查重（「这个视频下载过了」）不认存下的网页、复刻的整站。
+  - 回放服务加访问令牌：入口地址换 HttpOnly、SameSite=Strict 的 cookie，不带的一律 403（这台电脑上别的程序、别的账号读不到录下的私密页面）。
+    素材库「在浏览器中打开」「预览 AI 复刻的工程」、插件的「打开」、AI 复刻页都改成带令牌的地址。
+  - 再跑「用 AI 复刻」时已有的 `project/` 整个移进废纸篓（页面上先说一句），不再不打招呼清空。
+  - 录同站网页不跟退出、注销、退订、删除这类链接（路径、参数、链接文字一起看，MediaWiki、phpBB 的写法也拦）。
+  - 录下的文件名避开 Windows 保留设备名（`nul.js` → `_nul.js`）。magpie 地址只写端口时宿主不再崩，IPv6 地址加方括号。
+  - 素材库「打开定格版」按真有的文件给，第一页没存成就不出这个按钮。
+  - 回放里的视频放得出来了（原来 mp4、webm 都是 MEDIA_ERR_SRC_NOT_SUPPORTED）：Service Worker 转 Range，回放服务按 Range 回 206 + Content-Range。
+  - 实测（测试版标识 `app.captae.dev.fixpage`、测试数据目录、窗口藏着，Chrome for Testing 无界面，AI 复刻只连本机的假 magpie）：脚本和记录在维护者本机 `work/fix-page-capture/`。
+
+## 网页上的原生下载按钮、帖子对应、字幕（2026-11-28，分支 `native-buttons`）
+
+计划、设计稿、每一步的测试结果在维护者本机 `work/native-buttons/`（`PLAN.md`、`design/`、`test/`）。做法写在 DESIGN 第 6、8 节，动效在 MOTION 配方 l。
+
+- **按钮放进网站自己的那一排**：YouTube（看视频页点赞左边、Shorts 右边那一列）、X（操作栏书签和分享之间，视频帖和图片帖）、小红书（互动栏评论和分享之间，视频和图文笔记）、B 站（转发后面）、
+  TikTok、抖音、Instagram、Facebook（视频旁边那一列分享下面；Instagram 帖子下面那一排分享后面）。样子照旁边的按钮，有它的视频不再出浮动按钮组；找不到那一排时浮动按钮组照旧。
+  按钮上显示「下载过了」和进度环。工具栏面板的开关改叫「在网页上显示下载按钮」（两种按钮一起管）。
+- **帖子和视频精确对应**：每个网站一个站点模块（`extension/lib/sites/`），视频一律按它认出来的帖子交给 Captae，不用标签页的网址；菜单打开时拿下载引擎读回的编号（`ProbeInfo.id`）比一次，
+  对不上、认不出都不下并说明。验收：Aside 里登录过的真网页上，YouTube、B 站、X（视频帖 38 条帖子、图片帖 11 条）、小红书、TikTok、Instagram、Facebook、抖音都对上，没有一条下错。
+  注意：只有 X 是真的拿两个来源的编号比（封面里的媒体编号 vs 帖子地址）；别的网站交出去的地址和比对用的是同一个编号，靠的是认帖子认得准，见下一节和 DESIGN 第 8 节。
+- **YouTube（和别的 yt-dlp 读得到字幕的网站）直接下字幕**：菜单里的「字幕」一节，只下那一条、存成 SRT；设置里填了「AI 模型」时多一条「翻译成（界面语言）」。桌面端下载页列着这些字幕任务。
+  素材库「生成字幕」取网站字幕也改成先读列表、只下一条（原来一次要三种语言的全部变体，YouTube 常回 429）。
+- **小红书图文、X 图片帖下原图**：菜单「全部 N 张原图」（打成 zip）和单独一张，存到浏览器的下载文件夹。小红书原图是 HEIC 时换成同尺寸的 JPEG。
+- 另外修了：小红书、抖音的播放器一直改时间文字，插件扫不到新出现的视频（弹窗里没有按钮组）；菜单开着时按 Esc 会把小红书的笔记弹窗也关掉；B 站老视频的菜单列出 1×1 的「封面图」。
+- **测试**：`cargo test -p captae-core` 全过、`captae-desktop` 全过、Windows 交叉检查通过；测试浏览器（Chrome for Testing + 开发版插件 + 开发版宿主，测试版 Captae 标识 `app.captae.dev.nb`、数据 `work/tmp/nb-home`）里
+  M0–M4 的测试见 `work/native-buttons/test/out/final.log`。
+- **登录过的浏览器里实测**：在 Aside 里临时换成开发版插件（测完换回正式版）看了 X、Instagram、Facebook、B 站、YouTube、小红书、抖音，按钮都在分享旁边、认的帖子对（只看、没下载）。
+  抖音弹窗里的视频要配合 4bcfc52（桌面端在看不见的网页里读抖音）才读得到清晰度，测试版里实测通过。
+- **没测到 / 没做的**：B 站的 CC、AI 字幕（要登录；AI 字幕的代码 `ai-zh` 的处理只有单元测试，见下一节）；TikTok 在 Aside 里没登录，登录后的推荐流没看；Facebook 信息流里的视频帖子还是浮动按钮组；X 一条帖子几个视频、
+  实况图的视频没碰到；「在访达中显示」字幕只测了拒绝那一半（真点会在屏幕上打开访达）。其他 6 种语言的译文还没补（`i18n.py check --strict` 发版前要齐）。
+
+## 原生下载按钮的发版前修复（2026-11-28，分支 `fix-native-buttons`）
+
+上一节那块做了独立审查，修了 8 条。测试脚本、截图、记录在维护者本机 `work/fix-native-buttons/test/`（测试版标识 `app.captae.dev.fnb`、数据 `work/tmp/fnb-home`）。
+
+1. **多视频帖子「发给 AI」**：原来比对过也还是交整条帖子，下载任务停在「选条目」，一定失败、还留下一条任务。现在插件把认出来的那一个带过去（`ShareOpts.playlist_item`），
+   操作栏的按钮（管整条帖子）菜单里不给「发给 AI」，认不出是哪一个不发；Captae 那边没带第几个、读回列表时取消那条任务、说明原因。
+2. **除了 X，别的网站「对不上就不下」不起作用**（地址和比对用同一个编号）：改成认不准就当认不出。Instagram、Facebook 的 Reels 按网址认时要正中、网址稳定 0.7 秒、在播，再比时长；
+   Facebook Reels 和信息流那一排 Reels 从视频自己身上取编号（`data-video-id`、包着视频的链接）；Facebook 信息流只认帖子头上的链接；Instagram 信息流帖子里有两个不同编号时认不出；
+   TikTok 那一列不在格子里、正中那一格还没稳定时菜单说「视频还在切换」。哪些网站比编号、哪些靠认帖子写在 DESIGN 第 8 节。
+3. **Linux 上中文长标题的字幕存不下**：`safe_name` 同时按 150 字节截（不切开一个字），拼后缀再用 `fit_name` 截一次。
+4. **B 站 AI 字幕**（`ai-zh`）显示成「ai（ZH）」、排序和「翻译成」出错：取语言前去掉 `ai-`，算自动生成。
+5. **B 站 av 号地址永远「没对上」**：av 号按公开的换算算出 BV 号再比。
+6. **Instagram 原声页认成「audio」**：编号后面不能再跟一段路径，排除 `audio` 这类。
+7. **原生按钮 busy 在深色底上看不见**：进度环的点和底圈跟着按钮的字色。
+8. **字幕任务快结束时闪「正在翻译字幕…」**：任务自己报说明（`TaskStatus.note`），界面照着显示。
+
+- **测试**：`cargo test -p captae-core` 全过（加了多视频发给 AI、文件名字节、B 站 AI 字幕、字幕任务说明的测试）；Windows 交叉检查通过；Docker 的 Ubuntu 22.04 里核心库单元测试 273 过、2 个没过（`engine::remux` 的 `fmp4_segments`、`fmp4_separate_audio`，容器里 apt 的 ffmpeg 4.4.2 的问题，改之前的代码一样没过），这次加的 6 个都过；`node --test scripts/test-extension.mjs`（新加，站点模块的规则）全过；
+  `i18n.py check --strict` 通过。测试浏览器里作者的 M1 6/6、M2 14/15（没过的是小红书图文笔记那一步脚本点不到信息流封面，和原来一样）、M3 9/9、M4 15/15；
+  针对性检查 `fix_checks.py`：B 站 av 号页（改之前没对上、改之后对上）、本机模拟的 X 多视频帖子（x.com 指到本机 HTTPS 测试页 + 假的 yt-dlp，只下第 2 个、整理好；读不出不发；不带第几个时 Captae 报原因、不留任务）、
+  字幕任务说明、深色底 busy（YouTube、X、TikTok 改之前改之后截图对照，`out/fix-dark-compare.png`）、TikTok 推荐流刚换视频就点。
+- **Aside 里登录过的真网页**（只注进站点模块、不点下载，自己开的标签页用完关掉，`aside_owner.py`）：Instagram Reels 快速往下滑 91 次读取，改之前认错 1 次、改之后 0 次（刚滑的那一下认不出，稳定后认对）；
+  Facebook Reels 改之后 160 次全对（编号取自 `data-video-id`）；Facebook 信息流那一排 Reels 改之前认错 1 个、改之后 0 个（下载引擎读回的时长和网页上的一致）；
+  Instagram 原声页改之前认成「audio」、改之后认不出；TikTok 推荐流（Aside 里 TikTok 没登录，点它自己的「观看下一个视频」换）换完 0.09–0.72 秒标「还在切换」、之后对上，没有认错。
+
+## 素材库分类（2026-11-28，分支 `library-categories`）
+
+- 用户提的：素材库太乱，接 AI 模型分类，用户自己填密钥（BYOK）。调研、实验和两次真模型整理的结果在维护者本机 `work/library-categories/`（`RESEARCH.md`、`live-run-1.md`、`live-run-2.md`）。
+- 做了什么（做法见 DESIGN 6.1）：每条素材最多一个分类，外加 AI 标签；素材库顶栏「用 AI 整理」→ 说明发什么、发给谁 → 整理 → 看结果、改名、合并、不要某一类 → 确认才写库；
+  侧栏多了「分类」一组（最多 8 个，加「未分类」），筛选菜单、详情「信息」、多选工具条里都能放进分类；新下载的自动放进已有的分类，转换、剪辑出来的跟着原素材；
+  用户亲手放的 AI 不再动。设置里原来的「字幕翻译」改成「AI 模型」一组（预设、测试连接、能不能看图、两个开关），字幕翻译和分类共用；密钥挪到 `secrets.json`（600），界面拿不到。
+  AI 助手多了 `library_categories`、`library_set_category`，`library_query` 能按分类筛。
+- 测试：`cargo test -p captae-core` 251 个单元测试全过（分类的增删改、合并、旧库加列、AI 标签、密钥文件、模型接口的各种回复、整理和归类的整个流程用假的 OpenAI 兼容服务测）；
+  DeepSeek `deepseek-flash` 整理维护者真素材库的副本两次（共约 0.008 美元），第二次 45 条分成 5 类、没有留在未分类的；演示构建上点过一遍、截图（`work/library-categories/shots/`），没有页面报错。
+- PR #1 自动审查（Codex、Devin）的意见逐条看过（11-28）：确认一次写进一个事务、出错时整理结果还留着；迟到的归类结果和分类核对后再写，分类编号不重复用；归类、提分类的回复格式不对算失败，不清掉原来的分类；模型多给的类只要前面的；看图测试按 `color` 判断；地址换成另一家时密钥清掉；整理前的说明写上会发字幕开头；不加密的远程地址给提示；下载页移除失败的任务时删掉下到一半的文件。不是问题的几条（服务器文件名带路径、恢复队列中途退出、HLS 不写偏移的字节范围）在代码里有处理。
+  新加的两句界面文字只有英文译文，其余 6 种语言等发版前统一补（`i18n.py check --strict` 现在不过）。
+- 没做的：真窗口里没看过；7 种语言的译文是 AI 翻的；从 X 时间线下的视频入库时标题是「主页 / X」、帖子文字没存（插件那边的事，影响搜索和分类，没在这一轮做）；
+  手机端（`apps/ios`、`apps/android`）的素材库还没有分类（`captae-remote` 的 `/v1/library` 没加分类参数）。
+
+## 只下一段（2026-11-29，GitHub issue #4）
+
+用户在 issue #4 里要「片段下载」。做法见 `docs/DESIGN.md` 4.9：桌面端输入框「+」›「只下一段…」填开始、结束时间（不做读完信息后拖把手，用户选的是填时间），AI 助手 `download` 加 `start` / `end` / `precise`，命令行 `--section 1:23-4:56 [--precise]`；插件面板没加。
+网页视频用 yt-dlp `--download-sections` 只下这一段，直链和 M3U8 整个下完再截。只下了一段的素材标 `clip`，不算这个链接「下载过了」。
+- **测试**：`cargo test -p captae-core`（289 个单元测试 + 端到端，含新加的 `section_download`）、`-p captae-cli`、`-p captae-mobile` 全过；Windows 交叉检查通过；`tsc`、演示构建、`i18n.py check --strict` 通过（8 种语言的词条都补了）。
+  Docker 的 Ubuntu 22.04 里核心库单元测试 286 过、2 个没过（还是 `engine::remux` 那两个，容器里 ffmpeg 4.4.2 的问题）；端到端测试在容器里网页那一步过了，直链那一步和原有的 `end_to_end` 一样挂在容器里 apt 的 aria2 1.36 不认 `--no-want-digest-header`（和这次无关）。
+  演示构建的截图在 `work/shots/section/`（脚本 `work/clip/test/section_shot.py`）。
+- **没做**：插件面板里填时间；手机端导入从电脑传来的片段时不带 `clip` 标记；演示数据的译文表（`mock-i18n.json`，维护者本机用 Gemini 生成）没重新生成，演示版换成别的语言时「只下 …」那几个字还是中文。
+- **要在真机上看的**：真窗口里的弹层、真 YouTube 链接只下一段——2026-11-30 在三个平台的真机上都测过了，见「0.4.0 发版前的测试和修复」。
+
+## 登录窗口：通行密钥、密码填充 → 在浏览器里登录（2026-11-29）
+
+用户：「登录页面不支持通行密钥，还有密码填充也有问题」，密码填充是「点密码框什么都不弹」；用户选了「在浏览器里登录」。
+原因（DESIGN 5.1 最后一条）：macOS 只给浏览器开放通行密钥和「密码」App 的自动填充，Captae 的内嵌网页修不好。
+做法（DESIGN 5.2）：登录窗口工具条加「在浏览器里登录」，Captae 用装了插件的浏览器打开插件的过渡页 `popup/login.html#<令牌>`，
+在浏览器里登录好，插件把这个网站的 cookies 交回来写进登录存储（有登录规则的网站自动结束、把主窗口拿到前面；其他网站点「完成」时写）。
+改了核心库（`login::Handoff`、本机接口 `/v1/login/*`、宿主 `login-begin` / `login-cookies`、`hello` 的 `caps`）、桌面端（`login.rs`，Windows、Linux 写 cookie 的函数改成正式的）、
+工具条（三种样子）、插件后台和新的过渡页，8 种语言的词条、README 中英、DESIGN 5.1 / 5.2 / 11。计划在 `work/login-browser/PLAN.md`。
+- **测试**：核心库单元测试 290 过、桌面端 16 过；Windows 交叉检查通过；Docker 的 Ubuntu 22.04 里桌面端编译没有警告、测试 18 过，核心库相关的 48 过；
+  `tsc`、演示构建（`&bar=browser|browser-other|noext`，中英德法、最窄窗口，截图 `work/login-browser/shots/`、`overview.png`）、`build:popup`、插件 `node --check` 和 `test-extension.mjs`、`i18n.py check --strict`、`quotes` 都过。
+  真窗口：开发版（标识 `app.captae.dev.lb`，不显示窗口、`CAPTAE_TEST_NO_BROWSER`）+ Chrome for Testing（`work/login-browser/t_handoff.py`，12 项全过）：
+  插件没来打招呼、哔哩哔哩（浏览器里没登录不动存储 → 种上假 SESSDATA 写进存储并结束、本来就登录着一报到就好）、本机测试网站（点「完成」写进去）、令牌不对、回到这里登录、10 秒没报到、日志里搜不到 cookie 的值；
+  `t_cmdline.py`：浏览器开着时命令行和 `open -a` 交来的过渡页地址都能打开。
+- **没测到**：真账号（Google 用通行密钥、B 站用密码管理器）在浏览器里登录一次再下载要登录的视频，要维护者自己试；~~真的从 Captae 里用 `open -a` 拉起 Chrome；Windows、Linux 真机~~（2026-11-30 都测过了，见「0.4.0 发版前的测试和修复」）。
+- **已知**：Captae 刚打开、插件还没打招呼（最多 1 分钟）时按钮会先说插件没连上；Google 账号的会话 cookie 在 Chrome 里绑设备（DBSC）时，拿到 Captae 里可能用不久。
+  窗口里本身还是用不了通行密钥和存好的密码（系统限制），网站先推通行密钥时要自己点「用其他方式登录」或者改走浏览器。
+
+## 0.4.0 发版前的测试和修复（2026-11-30）
+
+用户：「看看自上次更新以来现在有什么更新，之后给它们全面跑一次测试E2E 还有各个平台都要安排上，合并一下，再发一个 release」。
+计划和逐步记录在维护者本机 `work/release-0.4.0/PLAN.md`（Devin 说明 `devin/*.md`、回报 `devin/*.out`、证据 `devin/ev-*`、日志 `logs/`）。
+
+- **0.3.0 以后的更新**：aria2 从源码编（issue #3）、只下一段（issue #4）、在浏览器里登录（原来没提交，1250a14）；issue #3 的第二个问题（语音识别模型下不了）没人修——
+  macOS 15 的系统 Python 3.9 只装得上 huggingface_hub 1.8.0，它给进度条多传 `name`，修了（19f42ed）。版本号 0.4.0。PR #2（外部贡献者改 README 一个词）CLA 没签，没合。
+- **独立审查**（`review/REPORT.md`）：中 3、低 8，修了 9 条（9da81f1）：只下一段「从 0 到超过时长」就是整个视频（原来存进 queue.json 下次打开任务会丢）、
+  截不了 / 截失败时整个保存不标片段、浏览器登录写存储先记下原来的、写完回读核对、失败放回去，插件连上级域名的 cookie 一起取，
+  迟到的 LOGIN_GONE 不停新一轮，10 秒没报到令牌留着（浏览器冷启动慢），日志不记令牌，弹层两位小数。没改的：Chrome 多个用户资料（发布说明已知情况）、macOS 11 收到更新打不开（发布说明写了）。
+- **三个平台真机**（Devin，装正式候选包）：macOS 26.6、Windows Server 2022、Ubuntu 22.04。安装、只下一段（桌面端弹层、直链、M3U8、命令行、MCP）、
+  在浏览器里登录（真 Chrome；本机测试网站点「完成」、哔哩哔哩假 SESSDATA 自动带回、回到这里登录、令牌不对、Chrome 关着时拉起；Windows 另测了 Edge）、
+  语音识别、直链 / YouTube 下载、暂停继续、退出不留进程、录直播、插件网页按钮（只下一段不算下载过了）、工具栏面板、插件拉起 Captae、素材库转换剪辑、卸载、AppImage。
+  WebView2 的 AddOrUpdateCookie、WebKitGTK 的 add_cookie 第一次在真机上跑通。macOS 上 issue #3 那条路（系统 Python 3.9 + huggingface_hub 1.8.0）模型下完、字幕生成成功。
+- **真机查出、修了的（15c805f）**，都不是这次新改出来的：
+  - Windows 没装微软 VC++ 运行库：`import onnxruntime` 报 DLL load failed，转文字时 ctranslate2 建模型直接崩（access violation，什么都不打印），界面只说「语音识别没有完成」。
+    现在装完组件先试运行，起不来不说「可以用了」；转文字失败时 Windows 上再试一次、认出缺运行库给下载地址（装 vcredist140 后要重开 Captae 才好）。
+  - 转文字时 stderr 接了管道没人读（警告多了会把进程卡住）：现在一直读，失败带最后一行原因或退出码。
+  - Ubuntu 没装 python3-venv：`python3 -m venv` 照样建出没有 pip 的环境（退出码成功），报 No module named pip，装好 python3-venv 后还一直用坏环境。现在查 pip，没有就删环境、提示装 python3-venv。
+  - uv 在 ~/.local/bin 放的 python3.12 是链接，用链接建的环境找不到标准库（维护者 Mac 上发现）：建失败时换真路径再建一次。
+  - 手动跑的 `crates/captae-core/tests/whisper_live.rs`：真装组件、下 tiny 模型、转一段话。
+  - Ubuntu 没装 python3-venv 时 `python3 -m venv` 有时退出码 1、目录留着，「请装 python3-venv」打在 stdout 上（原来只看 stderr，第一次点安装只说「建 Python 环境失败：」）：
+    建失败时删目录、stdout 和 stderr 一起看（7f37eff，测试 failed_venv_leaves_nothing_behind 在 Docker 的 Ubuntu 22.04 上跑）。
+- **第三轮**（15c805f 的包）：Windows 没装 VC++ 运行库时点安装，提示「缺少微软的 Visual C++ 运行库，装上以后重新打开 Captae 再试」和下载地址，不显示 Ready；
+  装 vcredist140、重开后装好，speech.wav 和视频都转出字幕；只下一段、浏览器登录、直链下载冒烟都过。Linux：提示装 python3-venv、装好后一次装上，直链 / 网页下载过。
+  Linux 上转文字 Devin 加不进本机文件，改在 Docker 的 Ubuntu 22.04 里用 whisper_live 真装真转过了（Python 3.10.12）。
+  Linux 上 L3/L4/L6/L7、暂停继续、插件按钮、AppImage 加载插件没在这一轮真机上测：那台 Chrome「加载已解压」的 GTK 文件框没法自动操作；这些逻辑三个平台共用、
+  macOS 和 Windows 真机过了，Linux 自己的部分（add_cookie、打开浏览器）第二轮 L2 过了。
+- **测试环境的事**（不是 Captae 的问题）：Devin 有一台 Ubuntu（Xtigervnc + KDE）XTEST 鼠标点不中任何窗口，换了一台；apt 装的正式版 Chrome 158 在那台上装不了解压的插件，改用 Chromium / Chrome for Testing；
+  archive.org、Devin 的网速太快，暂停测试改用测试工具里的限速服务（`work/release-0.4.0/devin/kit/captae_test.py slow`）；Blender 的 Big Buck Bunny 直链 404 了。Devin 附件上限约 150 MB 以下，安装包切成 45 MB 一块传。
+- **没改的小毛病**：只下一段「开始超过时长」归成 unknown 错误码，命令行「下一步」写「没认出是什么问题」（15 个错误码界面 / 插件 / AI 共用，为这一句加新码牵动大）；
+  正式版桌面端编译有 2 条 unused_mut 警告（只在正式版，app_update.rs:405、remote_cmds.rs:26，0.3.0 就有）。
+- **还是要维护者自己做的**：真账号（Google 通行密钥、B 站密码管理器）在浏览器里登录一次再下要登录的视频。
+
+## issue #5（烧进画面的中文成了方框）和更新说明（2026-11-30，跟 0.5.0 一起发）
+
+用户：「这个修一下吧。之后从下个版本开始，在应用更新前就可以看到更新内容，更新完后也会显示一下有什么内容吧」；定了跟 0.5.0 一起发、现在只写代码和测试、不在 issue #5 下回复。
+提交 8fa7f44、76d4cb9、830bd1d。计划和记录在维护者本机 `work/whats-new/`（`PLAN.md`、截图 `shots/`、Devin 说明和证据 `devin/`、实测脚本 `real-test.py`）。
+
+- **issue #5**：Captae 烧字幕不指定字体，libass 用 Arial，中日韩的字靠系统补字；macOS 上 CoreText 先给系统私有目录的 `PingFangUI.ttc`，libass 打不开，
+  有的电脑接着找得到下载好的苹方，有的找不到，字就成了方框。现在 SRT / VTT 里有中日韩文字时直接指定系统自带的字体（做法和字体表见 DESIGN 第 6 节字幕），
+  Linux 上系统没装中日韩字体时先报「先装 fonts-noto-cjk」、不烧。三个平台实测（Devin，用 0.4.0 包里的 ffmpeg 手动烧中日韩，不指定 vs 指定）：
+  macOS 26.6 原样复现了方框（中文），指定后正常；Windows 不指定也不出方框（DirectWrite 会补），指定后中文用雅黑（原来补成正黑 UI）；
+  Ubuntu 没装中日韩字体时两种都是方框，装了 fonts-noto-cjk 后指定的各用各的字形（不指定的中韩都补成日文字形）。Docker 的 Ubuntu 里装字体前后各真烧了一次。
+- **更新说明**：每个版本一份 `apps/desktop/release-notes/<版本>.json`（8 种语言）。更新前（「重新打开」前的弹窗、设置 › 关于）显示新版本的说明（来自 latest.json 的 `notes`，发版脚本从这个文件生成）；
+  更新后第一次打开弹「已更新到 x」（应用里打包了各版本的说明，跳过的版本也列出来）。做法见 DESIGN 15.3、15.6。
+  演示构建截图（中英德日法、最窄窗口）；开发版真后端（`work/whats-new/real-test.py`，假的本机更新服务）4 项过；`i18n.py check --strict` 也查说明文件。
+- **发 0.5.0 时要做的**：`apps/desktop/release-notes/0.5.0.json` 里现在是这两条，0.5.0 其他功能做完往里加（8 种语言、条数一样），再照「公开发布」那一节发。
+  0.4.0 的 Captae 不认新的说明格式：0.4.0 的用户更新到 0.5.0 时，更新前还是只看到版本号，更新后能看到说明；从 0.5.0 往后的更新，更新前也看得到。
+- **待查**（0.4.0 发布后的真更新测试里看到的）：Linux AppImage 上浏览器插件没自己跟到 0.4.0，Devin 手动点了刷新；Windows、macOS 都是自己跟上的，
+  插件每分钟才打一次招呼，截图看不出 Devin 等了多久，可能只是没等够。下次有 Linux 真机时装着插件更新一次、等两分钟看看。
+  （2026-12-02 0.5.0 发版前 Linux 那台升级后什么都不碰，约 6 分钟自己跟上了：是没等够，不是 bug。）
+
+## 参考 sdown 的几批（2026-11-30）
+
+用户让看 kieranpatel191/sdown（Captae 0.2.0 的 AGPL 分支，只做了 macOS）有什么可以借的。只借思路、代码自己写（sdown 新加的代码没签贡献者协议，拷进来以后换不成 MIT，见 `docs/LICENSING.md`）。
+调研、计划、设计稿、每批的实测脚本和记录在维护者本机 `work/sdown-ideas/`（`RESEARCH.md`、`PLAN.md`、`PLAN-DETAIL.md`、`design/`、`test/b*_real.py`）。用户选了下面 8 批，第 6 批（语音识别换 whisper.cpp）不做。
+
+- 第 1 批 下载输入框（1d6b00a）：分享文案里取链接、几条一起下、「素材库里已有」、链接带时间点预填「只下一段」、下完那一行「生成字幕」。
+- 第 2 批 逐句字幕（585d26e）：`cues` 表 + FTS5 trigram，搜到字幕里的话列出哪一句、第几秒，剪出这一句、几句拼成一段；MCP `search_cues` / `get_cues`，命令行 `captae cues`。DESIGN 第 6、7 节。
+- 第 5 批 MCP 提示词模板和资源（9243c10）：由用户自己的 AI 来跑，Captae 不花额度。DESIGN 第 7 节。
+- 第 3 批 拖进来、复制文件（dea42b5、54d5514）：asset 协议只放行拖进来的那几个文件；Linux 上从网页拖链接时主窗口不跳过去（`drag_link::nav_guard`）。
+- 第 4 批 双语字幕、显卡编码（ec88504）：DESIGN 第 6 节字幕、「显卡编码」。
+- 第 7 批 图集（805e4f7、faa400c）：桌面端下小红书图文、抖音图集，实况图存成苹果的实况照片。DESIGN 4.10。
+- 第 9 批 微信视频号（c0327ff）：只做分享链接，借用户在 Captae 里登录的元宝解析，ISAAC64 自己写。解密属于绕过技术保护措施，用户知道后决定要做（`work/channels/RESEARCH.md` 第 6 节）。DESIGN 4.11。
+- 第 8 批 订阅（3c54307）：侧栏新的一页，每 6 小时查一次。DESIGN 4.12。
+- 测试：每批都在 Mac 隐藏测试版上实测（共 54 项）、Docker Ubuntu、Windows 交叉检查，单独审查过。Devin 在 Windows、Linux 上测过第 3、4、7 批（805e4f7），Linux 拖链接的问题就是那次发现的。
+- 测试开关 `CAPTAE_TEST_XHS_ORIGIN`、`CAPTAE_TEST_CHANNELS_ORIGIN`（把小红书、元宝的接口改到本机假服务）只在调试版里（0.5.0 发版前 Windows 打包检查发现原来正式版里也有，改了）。
+- 没做的：真的拖出到剪辑软件（三个平台的原生拖拽要另外调研）；⌘K、菜单栏、空闲时自动转写；抖音验证后留 10 分钟详情（会打断验证）。
+
+## 0.5.0 发版前的测试和修复（2026-12-02）
+
+用户：「把我们目前的这些更新总结一下，之后全面跑一次 E2E 测试，之后把现在两个 PR 都合进来，之后发版」。计划和逐步记录在维护者本机 `work/release-0.5.0/PLAN.md`（日志 `logs/`、审查 `review/REPORT.md`、Devin 说明 `devin/`）。
+用户定的：Devin 三台都用（候选包 + 发布后真更新）；真账号由用户在看得见的开发版（`work/release-0.5.0/joint.py`，标识 `app.captae.dev.joint`）里登录元宝小号和小红书，我来测。
+
+- **合进来的**：公开仓库 `main` 上维护者改的两次 README（README 英文版同步了徽章和 star 历史图）；外部贡献 PR #7（liuxiaoyusky，B 站完整下载按 8 MiB 分块请求，避开 HTTP 567）、
+  PR #9（iF2007，X「做成图片」最多 20 张、填满 / 原比例、记住浅深色，关 issue #8），两位都签了贡献者协议，用合并提交保留作者的提交。做法写进 DESIGN 4.1、第 8 节。
+- **独立审查**（`review/REPORT.md`）：高 0、中 3、低 5，都改了（59f3f1f）：X 引用了别的帖子的帖子页上「做成图片」做成被引用的那条（真 X 上确认：主帖第一个帖子链接是引用帖外层那个），
+  `postId` 改用站点模块的 `note`；PR #9 补的图按网页顺序、6 路、超过 4 张取 `name=medium`；烧字幕选字体按数量判断，「・」「ー」只算标点（中文译名里一个「・」会选到日文字体、缺简体字）；B 站录直播不分块。
+- **打包时查出来的**：
+  - 全新的编译目录里 release 编不过：设了 `MACOSX_DEPLOYMENT_TARGET`（12 及以上）时，strip 过的过程宏动态库在 Xcode 27.2 / macOS 27.2 上加载不了（mis-aligned LINKEDIT string pool）。
+    主目录的 `target/` 一直复用 11-24 没设部署目标时编的过程宏，所以 0.4.0 没碰上。`Cargo.toml` 加 `[profile.release.build-override] strip = false`（bc29aee）。
+  - 正式版里留着两个测试开关（见上一节），Windows 打包检查拦下（c0e5ff6）。
+  - 订阅页弹层的提交按钮借用侧栏「订阅」词条，英文是名词（3a726d0）。
+- **测试**：本机全套检查（`run-checks.sh`）、Docker Ubuntu 22.04（核心库 345，2 个 `engine::remux` 老问题）、各批实测 54 项和更新说明实测（改成从 0.4.0 升 0.5.0）都在候选分支上重跑过；
+  PR #9 在 Chrome for Testing 里对真 X 帖子 11 项（`t_pr9.py`）；PR #7 用候选分支的命令行真下 B 站公开视频三次（这台电脑碰不到 567）。
+- **和维护者一起实测**（看得见的开发版 `joint.py`，维护者登录元宝小号）：视频号接口现在回的是新样子 `data.feedInfo`（直接给 H.264 / H.265 地址、没加密），原来的代码只认 `data.object`，
+  两条真链接都报「元宝的解析方式变了」；改成新旧都认、取 H.264（3ba8adc），两条都下完、完整解码过。小红书维护者不登录，抖音图集没去验证，这一版这两样没用真账号测过。
+- **Devin 三台真机**（候选包，说明和证据在维护者本机 `work/release-0.5.0/devin/`）：每台先装 0.4.0 再盖 0.5.0，「已更新到 0.5.0」只弹一次、数据设置都在；各批新功能、issue #5、PR #7、PR #9、回归、卸载、AppImage 都过了
+  （Linux 上界面「只下一段」弹层的时间框、X 操作栏的点击是那台机器的自动化点不准，macOS、Windows 都过）。插件跟着换：Linux 那台什么都不碰约 6 分钟自己跟上，上面「待查」那一条可以划掉。
+  查出来、修了的（都不是这一版新改出来的）：
+  - Windows 手动运行新版安装程序、选「先卸载旧版」报「Unable to uninstall!」：安装钩子 `stop-helpers.ps1` 把原地运行的旧版 `uninstall.exe` 也结束了。现在跳过自己往上的进程和卸载程序（b40abfa）；
+    0.4.0 的卸载程序里还是旧脚本，从 0.4.0 手动升级还会碰上（发布说明写了改选「不卸载」），应用内更新不走这一步。
+  - 下到一半退出再继续，保存位置里有同名文件时另起新名字从头下（dfb1f09）；同名的两个直链任务同时在列表里时第二个接着写第一个的半截文件（9bea488）。DESIGN 4.1。
+  - 下完写的大小是下载中偏大的预估（YouTube 743 MB 实际 173 MB，dfb1f09）；同一个链接再下一次时 yt-dlp 直接用已有的文件、记录里什么都没写（b40abfa）；重开后暂停的任务写「已下载的 0 MB 会保留」（a14fdee）。
+
 ## 目录
 
 ```
@@ -120,7 +343,7 @@ CAPTAE_HOME=<测试目录> target/debug/captae-desktop
 ## 打包
 
 ```
-cargo install tauri-cli --version "^2" --locked   # 只需一次
+cargo install tauri-cli --version "^2.12" --locked   # 只需一次；要 2.12 以上（应用内更新的签名，DESIGN 第 15 节）
 scripts/build-release.sh                      # fetch-sidecars.sh → cargo tauri build（.app）→ 有证书时 sign-macos.sh 重签、交给 Apple 公证 → dmgbuild 做 dmg（有证书时也签名、公证）→ check-bundle.sh，编译时去掉本机路径
 scripts/render-dmg-background.sh              # 改了安装包窗口的背景页或 layout.json 以后重新截背景图
 ```
@@ -182,7 +405,7 @@ scripts/render-dmg-background.sh              # 改了安装包窗口的背景�
   macOS 菜单栏里系统自己加的几项（开始听写、表情与符号）跟系统给 Captae 选的语言，在 Captae 里另选语言时不跟着换。手机端（`apps/ios`、`apps/android`）的界面文字不在这次范围里。
 - 自己从源码打、没有 Developer ID 证书的包没有公证：第一次打开要到「系统设置 › 隐私与安全性」点「仍要打开」。正式发布的包签名、公证见上面「打包」。
 - macOS 只打了 Apple Silicon 的包，Intel Mac 没做。Windows、Linux 见上面「Windows / Linux 版」。Firefox 不做。
-- 附带的 aria2c 来自 Homebrew，`scripts/fetch-sidecars.sh` 需要本机先 `brew install aria2`。ffmpeg 来自 ffmpeg.martin-riedl.de（带 libass；Homebrew 的 ffmpeg 没有 libass）。
+- 附带的 aria2c 由 `scripts/fetch-sidecars.sh` 从官方源码包编（和 Linux 版同一组源码包，按 macOS 12.0 编，需要 `brew install pkg-config`）；0.3.0 及以前拷的是 Homebrew 版，只能在 macOS 26 以上运行（issue #3）。ffmpeg 来自 ffmpeg.martin-riedl.de（带 libass；Homebrew 的 ffmpeg 没有 libass）。
 - GPL 源码（2026-11-26 定）：每个版本的 Release 页附上 FFmpeg、aria2、yt-dlp 对应版本的源码包，`licenses/README.md` 里「三年内可索取」的书面承诺也保留，兜底 FFmpeg 静态链接的各个库。
 - 打赏入口没加。CI 在 `.github/workflows/`：`ci.yml`（核心库测试、界面类型检查、词表、插件面板产物）、`release-winlinux.yml`（手动运行，打 Windows / Linux 包并挂到 Release）、`cla.yml`（贡献者协议）。
 - 直播还没开始时（`live_upcoming`）只给出开始时间，没有「开始后自动下载」。
@@ -218,8 +441,42 @@ scripts/render-dmg-background.sh              # 改了安装包窗口的背景�
 - 用真账号在登录窗口里登录 YouTube、B 站、X 只能维护者自己做，还没做（见上面「给真人测试版之前要请人做的」）。
 - 2026-11-27 发布了 v0.2.0：https://github.com/sol1560/Captae/releases/tag/v0.2.0 （dmg、Windows 安装程序、deb、AppImage、4 个 GPL 源码包、SHA256SUMS.txt）。
   三个平台的检查脚本都通过（Windows 两条提醒是没签名）；CI 通过。
+- 2026-11-28 发布了 v0.3.0：https://github.com/sol1560/Captae/releases/tag/v0.3.0 （dmg、Windows 安装程序、deb、AppImage，四个平台的应用内更新包和 `.sig`、`latest.json`，
+  4 个 GPL 源码包（附带程序版本没变，沿用 0.2.0 的）、SHA256SUMS.txt）。这一版合进了原生下载按钮、存网页和复刻整站、素材库分类、应用内更新，各自发版前独立审查过、问题修完；
+  三个平台的检查脚本都通过（Windows 两条提醒是没签名），CI 通过，`release-sign-updates.sh` 先 `--no-upload` 演练再上传。发版过程记在维护者本机 `work/release-0.3.0/PLAN.md`。
+  0.3.0 是第一个带应用内更新的版本：0.2.0 的用户要手动装一次，从 0.3.0 起靠 `keys/updater.key` 签的更新包自己更新（钥匙丢了就再也发不出能装上的更新）。
+- 0.3.0 以后、还没发版的（2026-11-29）：macOS 版附带的 aria2c 改成从源码编（issue #3：0.3.0 带的 Homebrew 版只能在 macOS 26 以上运行，15.7.8 上一启动就报 `Symbol not found: _pipe2`）；
+  Info.plist 的最低系统从 Tauri 默认的 10.13 改成 12.0（附带的 ffmpeg、deno 本来就要求 12.0）。发下一版时注意：macOS 11 上装着 0.3.0 的人收到应用内更新以后会打不开
+  （更新不看系统版本），Release 说明里写一句；aria2 静态链接的库和 Linux 版是同一组，源码地址写在 `licenses/aria2/SOURCE.md`，源码包照旧只附 aria2 本身。
+- 2026-11-30 发布了 v0.4.0：https://github.com/sol1560/Captae/releases/tag/v0.4.0 （标签指向 76784d4；dmg、Windows 安装程序、deb、AppImage，四个平台的更新包和 `.sig`、`latest.json`，
+  4 个 GPL 源码包（附带程序版本没变，沿用 0.2.0 / 0.3.0 的）、SHA256SUMS.txt，共 15 个文件）。macOS 包用 76784d4 本机打的（公证 0 条提醒、check-bundle 全过），
+  Windows / Linux 是 release-winlinux.yml 46388813227 按标签打的（检查都过，Windows 两条提醒是没签名）；`release-sign-updates.sh v0.4.0 --run 46388813227` 先 `--no-upload` 演练再上传，
+  三个安装包和 CI 日志的 SHA256 对上、四个签名核对过、SHA256SUMS.txt 和本机逐个核对过。发布说明写了 macOS 11 上装着 0.3.0 的先别更新（最低系统改成 12）。
+  测试和修复见上面「0.4.0 发版前的测试和修复」，过程记在维护者本机 `work/release-0.4.0/PLAN.md`。候选分支 `rc/0.4.0` 用完删了。
+  发布后 Devin 三台从 0.3.0 真的走了一次应用内更新到 0.4.0（Windows NSIS、Linux AppImage、macOS）：都过；在下的任务接着下（Windows、macOS 测到）、插件跟着换（Windows、macOS 自己跟上，Linux 手动点了刷新，见上面「待查」）。
+- 2026-12-03 发布了 v0.5.0（GitHub 记 2026-12-02T18:21:56Z）：https://github.com/sol1560/Captae/releases/tag/v0.5.0 （标签指向 9bea488；dmg、Windows 安装程序、deb、AppImage，四个平台的更新包和 `.sig`、`latest.json`，
+  4 个 GPL 源码包（附带程序版本没变，沿用 0.4.0 的）、SHA256SUMS.txt，共 15 个文件）。macOS 包用 9bea488 本机打的（公证 0 条提醒、check-bundle 全过），
+  Windows / Linux 是 release-winlinux.yml 46934268723 按标签打的（检查都过，Windows 两条提醒是没签名）；`release-sign-updates.sh v0.5.0 --run 46934268723` 先 `--no-upload` 演练再上传，
+  三个安装包和 CI 日志的 SHA256 对上、四个签名核对过、SHA256SUMS.txt 和本机 14 个文件逐个核对过。合进了 PR #7、#9；issue #8 推送合并时没被「Closes #8」自动关，留给维护者决定。
+  测试和修复见上面「0.5.0 发版前的测试和修复」，过程记在维护者本机 `work/release-0.5.0/PLAN.md`。候选分支 `rc/0.5.0`、`test/sdown-b1-b7` 用完删了。
+  发布后 Devin 三台从 0.4.0 真的走了一次应用内更新到 0.5.0（证据在 `work/release-0.5.0/devin/ev-update-*`）：自己查到新版、后台下好、「重新打开」装上、「已更新到 0.5.0」只弹一次、关于页 0.5.0，三台都过；
+  Windows 安装程序静默装完，没有文件占用。更新时在下的任务接着下：Windows（16% 时更新，没点继续就接着下完）、macOS（41%）测到，Linux 那次更新前就快下完了，没测到（Linux 重开接着下在发版前测过）。
+  插件跟着换：Windows 约 2 分钟扩展页就是 0.5.0；macOS、Linux 那两台 Chrome 加不上解压的插件（Linux 连最小的测试插件都加不上），只核到插件文件换成了 0.5.0。
+  看到但不改的小地方（以前就这样）：`captae --version` 不认（`captae help` 第一行是版本）；超过 1 GiB 的直链下载中总大小按 aria2 的读数算，aria2 只给一位小数（1.1GiB），比真实大小少几个百分点，下完写真实大小。
 - 以后在本地分支 `public-main` 上开发（跟踪公开仓库的 `main`）。旧历史在本地 `round3` 等分支和远端 `archive`（`Captae-archive`），不要推到公开仓库。
-- 发新版：改四处版本号 → macOS 用 `scripts/build-release.sh` → 推标签、建草稿 Release 传 dmg 和源码包 → 手动运行 `release-winlinux.yml`（填标签、勾上传）→ 补 `SHA256SUMS.txt` → 发布。
+- 发新版：先写这一版的更新说明 `apps/desktop/release-notes/<版本>.json`（8 种语言，应用里更新前后都显示它，发版脚本没有它就停）→ 改四处版本号 → macOS 用 `scripts/build-release.sh`（也打出应用内更新用的 `.app.tar.gz` 和签名）→ 推标签、建草稿 Release 传 dmg 和源码包 → 手动运行 `release-winlinux.yml`（填标签、勾上传）
+  → `scripts/release-sign-updates.sh <标签>`（签 Windows / Linux 的更新签名、生成 `latest.json`、补 `SHA256SUMS.txt`，见 DESIGN 15.6）→ 发布。点「发布」那一刻，装着 0.3.0 以后版本的用户就会收到更新。
+
+## 应用内更新（2026-11-28，0.3.0 起）
+
+- Captae 能在应用里更新自己（macOS、Windows、Linux 的 deb 和 AppImage）：Tauri 官方更新插件，更新地址是 GitHub 上最新 Release 的 `latest.json`，minisign 签名，
+  签名里带版本号。做法、界面、发版、测试见 `docs/DESIGN.md` 第 15 节，计划和实测记录在维护者本机 `work/updater/`。
+- 跟着做的：tauri 升到 2.12（插件要求）；浏览器插件和宿主跟着 Captae 换版本；AppImage 的插件文件夹拷到数据目录；自带的 yt-dlp 比自动更新装的新时用自带的。
+- 签名私钥 `keys/updater.key`（`keys/` 不进仓库），密码在维护者的钥匙串里（服务名「Captae updater signing key」）。**私钥丢了，已经装上的 Captae 再也收不到更新**，要另外备份。
+- 0.2.0 没有这个功能：0.2.0 的用户要手动下载一次 0.3.0（README 写明）。
+- Devin 三台真机实测（2026-11-28）查出、修了的：Windows 安装钩子一个进程都没结束（安装程序是 32 位的，32 位 PowerShell 读不到 64 位进程的路径），浏览器拉起的插件宿主占着 captae.exe，
+  更新装不上；captae.exe 文件属性里没有版本号；点「重新打开」时在下的任务新版里没接着下（Windows 被记成失败，各平台的任务号重新打开后对不上）；
+  macOS 更新后新窗口不到前台；deb 在密码框点取消照样装上；AppImage 随带的系统库清单没跟着 Tauri 2.12 重新生成。做法见 DESIGN 14.7、15.2，记录在 `work/updater/PROGRESS.md`。
 
 ## 许可证和商业模式（已定）
 

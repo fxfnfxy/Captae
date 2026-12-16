@@ -35,7 +35,6 @@
   "还要约{n}分钟": "Noch ca. {n} Min.",
   "还要 1 小时以上": "Noch über 1 Stunde",
   "微信视频号": "WeChat Channels",
-  "暂不支持，这次还下不了": "Noch nicht unterstützt, Download vorerst nicht möglich",
   "{site} 视频": "Video von {site}",
   "会自动选最清晰的版本": "Wählt automatisch die beste Qualität",
   "在线视频（M3U8）": "Streaming-Video (M3U8)",
@@ -131,6 +130,14 @@
   "登录好以后点「完成」": "Melde dich an und klicke dann auf „Fertig“",
   "验证在{site}自己的网页里完成，Captae 不会替你点。验证结果只留在这台电脑上，在「设置 › 已登录的网站」里可以清除。": "Die Bestätigung erfolgt auf der Webseite von {site} selbst. Captae klickt nichts für dich. Das Ergebnis bleibt nur auf diesem Computer und lässt sich unter „Einstellungen › Angemeldete Websites“ löschen.",
   "账号密码直接交给{site}，Captae 看不到。登录状态只留在这台电脑上，在「设置 › 已登录的网站」里随时可以退出。": "Benutzername und Passwort gehen direkt an {site}. Captae sieht sie nicht. Deine Anmeldung bleibt nur auf diesem Computer, und du kannst dich jederzeit unter „Einstellungen › Angemeldete Websites“ abmelden.",
+  "在浏览器里登录": "Im Browser anmelden",
+  "回到这里登录": "Hier anmelden",
+  "在{browser}里登录好会自动带回来": "Melde dich in {browser} an – Captae übernimmt das automatisch",
+  "在{browser}里登录好以后，回到这里点「完成」": "Melde dich in {browser} an und klicke dann hier auf „Fertig“",
+  "浏览器里的 Captae 插件没有连上": "Die Captae-Erweiterung im Browser ist nicht verbunden",
+  "要用通行密钥或浏览器里存的密码，点「在浏览器里登录」。账号密码直接交给{site}，Captae 看不到。": "Für einen Passkey oder ein im Browser gespeichertes Passwort klicke auf „Im Browser anmelden“. Benutzername und Passwort gehen direkt an {site}. Captae sieht sie nicht.",
+  "已经在{browser}里打开登录页，通行密钥和存好的密码都能用。登录状态只交给这台电脑上的 Captae。": "Die Anmeldeseite ist in {browser} geöffnet. Dort funktionieren Passkeys und gespeicherte Passwörter. Deine Anmeldung geht nur an Captae auf diesem Computer.",
+  "在「<link>浏览器插件</link>」页里装好插件、确认它开着，再点一次「在浏览器里登录」。": "Installiere die Erweiterung auf der Seite „<link>Browsererweiterung</link>“ und prüfe, ob sie aktiviert ist. Klicke dann noch einmal auf „Im Browser anmelden“.",
   "加密连接": "Verschlüsselte Verbindung",
   "这个网页没有加密，别在这里输密码": "Diese Seite ist nicht verschlüsselt. Gib hier kein Passwort ein",
   "取消": "Abbrechen",
@@ -151,5 +158,72 @@
   "连着": "Verbunden",
   "视频§Windows、Linux 的用户文件夹": "Videos",
   "音乐§Windows、Linux 的用户文件夹": "Musik",
-  "图片§Windows、Linux 的用户文件夹": "Bilder"
+  "图片§Windows、Linux 的用户文件夹": "Bilder",
+  "分类§侧栏里的一组：素材库的分类": "Kategorien",
+  "未分类": "Ohne Kategorie",
+  "测试连接": "Verbindung testen",
+  "在磁盘映像里打开的 Captae 不能自动更新，先把它拖进「应用程序」文件夹": "Captae kann sich nicht selbst aktualisieren, solange es aus dem Disk-Image läuft. Zieh es zuerst in den Ordner „Programme“",
+  "先把 Captae 拖进「应用程序」文件夹再打开，才能自动更新": "Zieh Captae in den Ordner „Programme“ und öffne es von dort, um automatische Updates zu bekommen",
+  "Captae 所在的文件夹不能写入，不能自动更新": "Captae kann sich nicht selbst aktualisieren, weil sein Ordner schreibgeschützt ist",
+  "系统里没有输入密码用的 pkexec，不能自动更新": "Captae kann sich nicht selbst aktualisieren, weil pkexec (fragt nach deinem Passwort) nicht installiert ist",
+  "测试数据目录下不自动更新": "Keine automatischen Updates mit einem Testdatenordner",
+  "这个版本的 Captae 不能自动更新": "Diese Captae-Kopie kann sich nicht selbst aktualisieren",
+  "没有打开网页": "Seite konnte nicht geöffnet werden",
+  "有新版本 {version}": "Version {version} ist verfügbar",
+  "没有下载成": "Download fehlgeschlagen",
+  "没有更新成": "Update fehlgeschlagen",
+  "已更新到 {version}": "Auf {version} aktualisiert",
+  "看看改了什么": "Neuerungen ansehen",
+  "更新到 {version}": "Auf {version} aktualisieren",
+  "重新打开§装上新版、重新打开 Captae 的按钮，要短": "Neu starten",
+  "更新§侧栏里有新版本时右边的按钮，要短": "Updaten",
+  "重新打开 Captae 并更新？": "Captae neu starten und aktualisieren?",
+  "以后再说": "Später",
+  "还有{n}个任务在下载，重新打开后会接着下。": {
+    "one": "{n} Download läuft noch. Er wird nach dem Neustart fortgesetzt.",
+    "other": "{n} Downloads laufen noch. Sie werden nach dem Neustart fortgesetzt."
+  },
+  "正在录的{n}个直播会停止，录到的部分在重新打开后保存好。": {
+    "one": "{n} Livestream-Aufnahme wird gestoppt. Das bisher Aufgenommene wird nach dem Neustart gespeichert.",
+    "other": "{n} Livestream-Aufnahmen werden gestoppt. Das bisher Aufgenommene wird nach dem Neustart gespeichert."
+  },
+  "没有检查成": "Prüfung fehlgeschlagen",
+  "已经是最新的": "Bereits aktuell",
+  "打开": "Öffnen",
+  "这一版有什么新内容": "Neu in dieser Version",
+  "从 {from} 到 {to} 的新内容": "Neu von {from} bis {to}",
+  "在网页上看完整说明": "Alle Hinweise im Web",
+  "好的": "OK",
+  "松手放进素材库": "Loslassen, um zur Mediathek hinzuzufügen",
+  "松手开始下载": "Loslassen zum Herunterladen",
+  "视频、声音和图片；文件留在原来的位置": "Videos, Audio und Bilder. Die Dateien bleiben, wo sie sind",
+  "放进素材库{n}个": {
+    "one": "{n} Eintrag zur Mediathek hinzugefügt",
+    "other": "{n} Einträge zur Mediathek hinzugefügt"
+  },
+  "{n}个已经在素材库里了": {
+    "one": "{n} war schon in der Mediathek",
+    "other": "{n} waren schon in der Mediathek"
+  },
+  "{n}个不是视频、声音或图片，跳过了": {
+    "one": "{n} übersprungen, kein Video, Audio oder Bild",
+    "other": "{n} übersprungen, keine Videos, Audios oder Bilder"
+  },
+  "已经在素材库里了": "Schon in der Mediathek",
+  "没有放进素材库": "Nichts zur Mediathek hinzugefügt",
+  "正在放进素材库": "Wird zur Mediathek hinzugefügt",
+  "{n}个文件夹打不开": {
+    "one": "{n} Ordner ließ sich nicht öffnen",
+    "other": "{n} Ordner ließen sich nicht öffnen"
+  },
+  "一次最多放 500 个，剩下的再拖一次": "Höchstens 500 auf einmal. Für den Rest noch einmal ablegen",
+  "拖进来的东西里没有视频、声音或图片": "Im Abgelegten sind keine Videos, Audios oder Bilder",
+  "用你登录的腾讯元宝解析，画质是预览档": "Wird über deine Tencent-Yuanbao-Anmeldung gelesen, in Vorschauqualität",
+  "只认分享出来的链接（weixin.qq.com/sph/…）": "Ein anderer Channels-Link wird gerade gelesen. Dieser ist als Nächstes dran",
+  "订阅": "Abos",
+  "{title}有{n}个新视频": {
+    "one": "{title} hat {n} neues Video",
+    "other": "{title} hat {n} neue Videos"
+  },
+  "一次太多，没有自动下载，去「订阅」里挑着下": "Zu viele auf einmal für den automatischen Download. Wähle unter „Abos“ aus, was du willst"
 }

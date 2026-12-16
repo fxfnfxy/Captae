@@ -18,8 +18,11 @@ use std::path::PathBuf;
 use tauri::{Emitter, Manager, State};
 
 mod agent_cmds;
+mod app_update;
 mod asset_scope;
+mod category_cmds;
 mod clip_ask;
+mod drag_link;
 mod ext_cmds;
 mod login;
 mod media_server;
@@ -28,6 +31,7 @@ mod remote_cmds;
 #[cfg(target_os = "macos")]
 mod menu;
 mod open_browser;
+mod subs_cmds;
 mod task_cmds;
 
 type R<T> = Result<T, String>;
@@ -67,6 +71,8 @@ fn boot(app: State<App>) -> R<Value> {
         "sniffed": sniffed,
         "presets": c.presets(),
         "libraryCount": c.lib.count().map_err(e)?,
+        // 素材库的分类（侧栏「分类」那一组）
+        "categories": c.lib.categories().map_err(e)?.0,
         "tools": tools,
         "calls": c.lib.calls(100).map_err(e)?,
         "mcpCommand": mcp_command(),
@@ -122,6 +128,11 @@ async fn install_whisper(st: State<'_, App>, model: Option<String>) -> R<Value> 
 /// 仓库的位置是编译时写进程序的绝对路径（里面有编译人的用户名），只在调试版里编译，正式版只认安装包里的（scripts/build-release.sh）
 fn extension_dir(app: &tauri::AppHandle) -> Option<PathBuf> {
     let bundled = app.path().resource_dir().ok().map(|d| d.join("extension"));
+    // Linux 的 AppImage：用拷到数据目录里的那份（ext_cmds::stable_extension_dir）
+    let bundled = match (bundled, app.try_state::<App>()) {
+        (Some(b), Some(a)) if b.join("manifest.json").exists() => Some(ext_cmds::stable_extension_dir(b, &a.core.paths.data)),
+        (b, _) => b,
+    };
     #[cfg(debug_assertions)]
     let dev = Some(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../extension"));
     #[cfg(not(debug_assertions))]
@@ -373,8 +384,8 @@ async fn task_subtitle(st: State<'_, App>, id: i64, opts: SubOpts, burn: bool) -
             let mut v = serde_json::to_value(&r)?;
             v["preview"] = json!(r.list.iter().take(6).map(|c| (captae_core::util::clock(c.start).max("0:00".into()), c.text.clone())).collect::<Vec<_>>());
             if burn {
-                // 导出的格式可能是 TXT（没有时间轴），烧录一律用字幕内容另写的 SRT
-                let b = captae_core::subtitle::burn(&c2, &p2, &r.list, |x| rep.pct(0.6 + x * 0.4)).await?;
+                // 导出的格式可能是 TXT（没有时间轴），烧录用字幕内容另写一份：平常是 SRT，双语是两种样式的 ASS（subtitle::burn_result）
+                let b = captae_core::subtitle::burn_result(&c2, &p2, &r, |x| rep.pct(0.6 + x * 0.4)).await?;
                 v["burnedId"] = json!(c2.import_file(&b, Some(id), None).await?);
                 v["burned"] = json!(b);
             }
@@ -451,7 +462,7 @@ fn route_of(href: &str) -> String {
         None => href.split_once('?').unwrap_or((href, "")),
     };
     let page = path.trim_start_matches('/').trim_start_matches("app-").trim_end_matches(".html");
-    let page = if matches!(page, "downloads" | "library" | "agent" | "extension") { page } else { "downloads" };
+    let page = if matches!(page, "downloads" | "library" | "subs" | "agent" | "extension") { page } else { "downloads" };
     if hash.is_empty() {
         format!("/{page}")
     } else {
@@ -551,6 +562,10 @@ fn main() {
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| show_main(app)))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
+        // 主窗口不跳去别的网站：Linux 上从网页拖进来的链接会让它直接打开那个网页，拦下来当成拖进来的链接下载（drag_link.rs）
+        .plugin(drag_link::nav_guard())
+        // Captae 自己的更新（app_update.rs）：只在 Rust 里用，页面不直接调插件（没给 updater:* 权限）
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(move |app| {
             let paths = data_paths()?;
             let sidecar = std::env::current_exe().ok().and_then(|p| captae_core::tools::sidecar_dir_of(&p));
@@ -565,8 +580,12 @@ fn main() {
             app.manage(login::Login::default());
             login::prepare(app.handle());
             core.set_login_store(std::sync::Arc::new(login::DesktopStore(app.handle().clone())));
+            // 在浏览器里登录：插件经宿主、本机接口把浏览器里登录好的 cookies 交回来（login.rs 的 DesktopHandoff）
+            captae_core::login::set_handoff(std::sync::Arc::new(login::DesktopHandoff(app.handle().clone())));
             // 看不见的网页（抖音这种下载引擎读不了、网页自己拿得到的网站，见 page_reader.rs）
             captae_core::webpage::set_reader(std::sync::Arc::new(page_reader::Reader::new(app.handle().clone())));
+            // 再跑一次「用 AI 复刻」时已有的工程移进废纸篓（核心库没有 trash，见 web.rs 的 set_trasher）
+            captae_core::web::set_trasher(std::sync::Arc::new(|p: &std::path::Path| library_cmds::move_to_trash(p).map_err(library_cmds::trash_error)));
             if !login::separate_store() {
                 tracing::info!("macOS 14 以下没有单独的网页数据存储：登录窗口用默认存储（和 Captae 界面共用）");
             }
@@ -575,6 +594,13 @@ fn main() {
             let on_focus: captae_core::api::OnFocus = std::sync::Arc::new(move |t: captae_core::api::FocusTarget| {
                 let h2 = h.clone();
                 let _ = h.run_on_main_thread(move || {
+                    // 插件「在访达中显示」下好的字幕：只在文件管理器里选中，不把 Captae 拿到前面
+                    if let Some(p) = &t.reveal {
+                        if let Err(err) = reveal_path(p) {
+                            tracing::info!("没能在文件管理器里显示 {}：{err}", p.display());
+                        }
+                        return;
+                    }
                     show_main(&h2);
                     if let Some(href) = t.href() {
                         go_to(&h2, &href);
@@ -604,6 +630,26 @@ fn main() {
                     tracing::info!("外部工具预热用了 {:.1}s", t.elapsed().as_secs_f64());
                 });
             }
+            // 素材库整理过、开着自动归类：补上还没归类的（上次没分成的、Captae 关着时命令行下的）。等启动忙完再做
+            {
+                let c = core.clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_secs(20)).await;
+                    captae_core::categorize::sweep(&c).await;
+                });
+            }
+            // 旧素材回填逐句字幕（搜台词，2026-11-30）：启动 30 秒后，把有文字稿、旁边有 .srt / .vtt 的读进来，一次最多 500 条，不联网
+            {
+                let c = core.clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                    if captae_core::subtitle::backfill_cues(&c, 500).await > 0 {
+                        c.emit_library();
+                    }
+                });
+            }
+            // 订阅：定时查有没有新的（subs_cmds.rs）
+            subs_cmds::schedule(core.clone());
             // core 事件 → 页面
             let mut rx = core.subscribe();
             let h = app.handle().clone();
@@ -621,11 +667,16 @@ fn main() {
                 }
             });
             app.manage(App { core });
+            // AppImage：启动时就把插件文件夹拷到数据目录（换了新版的 AppImage 时更新它），插件从这里重新加载自己
+            #[cfg(target_os = "linux")]
+            let _ = extension_dir(app.handle());
+            // Captae 自己的更新：读记录、算装不装得了，打开 1 分钟后查一次，之后每 24 小时一次（app_update.rs）
+            app_update::init(app.handle(), &paths.data);
             // 被 kill（SIGTERM）、终端关掉（SIGHUP）、终端里按 Ctrl-C（SIGINT）时也和 ⌘Q 一样收拾再退出
             quit_on_signals(app.handle().clone());
             // --page library：页面还没加载，直接把地址换成 index.html#/library（单页应用按 # 选页面）
             if let (Some(p), Some(w)) = (start_page.as_deref(), app.get_webview_window("main")) {
-                if matches!(p, "downloads" | "library" | "agent" | "extension") {
+                if matches!(p, "downloads" | "library" | "subs" | "agent" | "extension") {
                     if let Ok(mut u) = w.url() {
                         u.set_path("/index.html");
                         u.set_fragment(Some(&format!("/{p}")));
@@ -681,6 +732,11 @@ fn main() {
                     let _ = w.show();
                 }
             }
+            // 刚更新完的第一次打开：把主窗口拿到前面。macOS 上 Tauri 的 restart 经 LaunchServices 用 `open -n -g` 打开（-g：不到前台），
+            // 旧窗口一关、新窗口出来却在别的窗口后面；Windows 是安装程序把它打开的，也不一定在前面。带 --background 启动的不动
+            if !background && app.try_state::<app_update::AppUpdate>().is_some_and(|u| u.just_updated()) {
+                show_main(app.handle());
+            }
             Ok(())
         })
         .on_window_event(|w, ev| {
@@ -717,13 +773,21 @@ fn main() {
             // 在这个回调返回之前做完（返回以后系统才结束进程），见 docs/DESIGN.md 第 11 节「退出」
             // 录直播的原始数据是边写边能读的格式，留在原处，下次打开时整理好（queue.rs 的 recover_recording）
             if let tauri::RunEvent::Exit = ev {
-                if let Some(a) = app.try_state::<App>() {
-                    captae_core::api::clear(&a.core);
-                }
-                remote_cmds::shutdown(app);
-                captae_core::tools::kill_all();
+                cleanup_on_exit(app);
+                // 有下好的新版：正常退出时装上，下次打开就是新版（收到结束信号、关机时不装，见 app_update::on_exit）
+                app_update::on_exit(app, QUITTING.load(std::sync::atomic::Ordering::SeqCst));
             }
         });
+}
+
+/// 退出时要做的收拾：删 control.json（命令行、MCP、插件靠它找桌面端）、关掉给手机的服务、结束还在跑的 yt-dlp、ffmpeg、aria2c 连同子进程。
+/// Windows 上装更新时插件会直接结束进程，运行安装程序之前也调它（app_update.rs 的 on_before_exit）
+fn cleanup_on_exit(app: &tauri::AppHandle) {
+    if let Some(a) = app.try_state::<App>() {
+        captae_core::api::clear(&a.core);
+    }
+    remote_cmds::shutdown(app);
+    captae_core::tools::kill_all();
 }
 
 /// 已经开始退出了（收到过一个结束信号）
@@ -823,17 +887,22 @@ fn invoke_handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'stat
             boot, set_settings, set_presets, preset_check, take_sniffed, library_count, add_job, job_action, set_variant, pause_all, resume_all,
             reveal, open_path, copy_text, read_clipboard, clip_ask::clip_check, media_server::media_src, choose_save_dir, save_dir_label, window_ctl, library_query, library_tags,
             task_convert, task_subtitle, task_trim, js_log, deps_status, open_url, install_whisper, extension_path, extension_install_help,
-            library_cmds::library_get, library_cmds::library_remove, library_cmds::library_trash, library_cmds::library_share,
+            subs_cmds::subs_list, subs_cmds::sub_add, subs_cmds::sub_update, subs_cmds::sub_remove, subs_cmds::sub_check, subs_cmds::sub_item,
+            library_cmds::library_get, library_cmds::library_find_url, library_cmds::library_import, library_cmds::copy_files, drag_link::drag_link, library_cmds::library_cues_search, library_cmds::library_cues, library_cmds::task_cut_lines, library_cmds::library_remove, library_cmds::library_trash, library_cmds::library_share,
             library_cmds::library_frames, library_cmds::library_waveform, library_cmds::subtitle_tracks, library_cmds::pick_audio_file,
-            library_cmds::task_concat,
+            library_cmds::task_concat, library_cmds::site_open, library_cmds::site_project_dir, library_cmds::site_open_project, library_cmds::site_snapshot,
+            category_cmds::library_categories, category_cmds::category_save, category_cmds::category_delete, category_cmds::category_merge,
+            category_cmds::category_reorder, category_cmds::asset_set_category, category_cmds::categorize_estimate, category_cmds::categorize_propose,
+            category_cmds::categorize_apply, category_cmds::categorize_discard, category_cmds::categorize_rest, category_cmds::ai_tags_clear, category_cmds::llm_test,
             agent_cmds::mcp_status, agent_cmds::agent_info, agent_cmds::mcp_config_plan, agent_cmds::mcp_config_write,
             agent_cmds::pick_folder, agent_cmds::export_skill, agent_cmds::preset_trial,
             ext_cmds::extension_status, ext_cmds::extension_register, ext_cmds::extension_test,
             engine_status, engine_update, proxy_status, choose_entries,
             login::login_open, login::login_close, login::login_sites, login::login_logout,
-            login::login_bar_state, login::login_done, login::login_cancel,
+            login::login_bar_state, login::login_done, login::login_cancel, login::login_browser, login::login_show_extension,
             task_cmds::task_cancel,
-            remote_cmds::remote_status, remote_cmds::remote_enable, remote_cmds::remote_pairing, remote_cmds::remote_revoke
+            remote_cmds::remote_status, remote_cmds::remote_enable, remote_cmds::remote_pairing, remote_cmds::remote_revoke,
+            app_update::app_update_status, app_update::app_update_check, app_update::app_update_download, app_update::app_update_restart
         ]);
     move |invoke| {
         let (label, cmd) = (invoke.message.webview_ref().label().to_string(), invoke.message.command().to_string());
